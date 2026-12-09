@@ -284,14 +284,19 @@ def run_extraction(
 
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as executor:
             pending = {
-                executor.submit(_extract_one_bag_worker, (bag, *bag_args, q))
+                executor.submit(_extract_one_bag_worker, (bag, *bag_args, q)): bag
                 for bag in bags
             }
             while pending:
                 _drain()
                 for fut in [f for f in pending if f.done()]:
-                    _finish(*fut.result())
-                    pending.discard(fut)
+                    bag = pending.pop(fut)
+                    try:
+                        _finish(*fut.result())
+                    except Exception as exc:  # noqa: BLE001 — a killed worker
+                        # (out of memory) breaks the pool: every bag still
+                        # unfinished fails with it, the others are kept.
+                        _finish(bag.path.name, [], repr(exc))
                 time.sleep(0.05)
             _drain()
 

@@ -212,3 +212,32 @@ def test_a_preprocessor_rerun_leaves_no_frame_of_the_longer_run(tmp_path):
     np.savetxt(seq / "a" / "timestamps.txt", 1.7e9 + 0.1 * np.arange(2))
     run_preprocessors(seq, [cfg])
     assert len(list((seq / "one").glob("*.npy"))) == 2
+
+
+def test_a_killed_worker_fails_its_bags_and_the_dataset_is_finalized(tmp_path, monkeypatch):
+    """Review 2026-12-09 (ROS-17): a worker killed by the OOM killer raised
+    BrokenProcessPool out of run_extraction and left the dataset unfinalized."""
+    import os
+    import time
+
+    import apairo_ros.runner as runner
+
+    bags = [_info(tmp_path / "in" / f"{n}.bag") for n in ("a", "b")]
+    real = runner._do_bag
+
+    def kill_b(bag, *args):
+        if bag.path.stem == "b":
+            time.sleep(1.5)  # let "a" finish first
+            os._exit(137)
+        return real(bag, *args)
+
+    monkeypatch.setattr(runner, "_do_bag", kill_b)
+    seen = []
+    results = runner.run_extraction(
+        bags, [LIDAR_TOPIC], tmp_path / "out", workers=2,
+        on_bag_done=lambda name, sk, err: seen.append(name),
+    )
+    by_name = {name: err for name, _, err in results}
+    assert sorted(by_name) == ["a.bag", "b.bag"] == sorted(seen)
+    assert by_name["b.bag"] and "BrokenProcessPool" in by_name["b.bag"]
+    assert (tmp_path / "out" / ".apairo" / "dataset.yaml").is_file()
