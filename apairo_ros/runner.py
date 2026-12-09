@@ -152,14 +152,15 @@ def _do_bag(
         def _mnt_direct_cb(stage, done, total):
             report(stage, done, max(total, 1))
 
-        extract_bag_to_mnt(
+        skipped.extend(extract_bag_to_mnt(
             bag, mission_dir,
             points_topic=mnt_points_topic,
             image_topic=mnt_image_topic,
             odometry_topic=mnt_odom_topic,
             max_points=mnt_config.max_points,
             progress_cb=_mnt_direct_cb,
-        )
+            sync_tolerance=mnt_config.sync_tolerance,
+        ))
         report("done", max(mnt_total, 1), max(mnt_total, 1))
         return skipped
 

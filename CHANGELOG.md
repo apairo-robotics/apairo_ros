@@ -61,7 +61,10 @@ reproduction.
   chain.
 - MNT export writes points, images and trajectory on one reference clock
   (points, else images, else trajectory), matching the other roles to the
-  nearest message within `sync_tolerance`; `timestamps.zarr` is that clock.
+  nearest message within `sync_tolerance`; `timestamps.zarr` is that clock. A
+  reference frame with no such message is left out, with a warning and its
+  count in `metadata.yaml` (`unmatched_frames`); the export is refused only
+  when no frame has one. A MNT-only run passes `sync_tolerance` on.
 - MNT export no longer crashes on mono images (mono8) and refuses 16-bit or
   float images, before writing anything, instead of clipping them to 255.
 - MNT export keeps float64 positions and the clouds' own dtype (UTM metres and

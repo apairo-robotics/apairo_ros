@@ -19,7 +19,9 @@ The reader takes the mission as synchronous: index i is one instant in every
 file. The roles are therefore written on one clock, the reference: the points,
 else the images, else the trajectory. For each reference frame the other roles
 keep their message nearest in time (within ``sync_tolerance``), and
-``timestamps.zarr`` is the reference clock. Images are uint8 JPEG: any other
+``timestamps.zarr`` is the reference clock. A reference frame with no such
+message for some role is left out, with a warning and the count in
+``metadata.yaml`` (``unmatched_frames``). Images are uint8 JPEG: any other
 dtype is refused, not clipped.
 """
 from __future__ import annotations
@@ -140,7 +142,7 @@ def extract_bag_to_mnt(
     if progress_cb:
         progress_cb("read", total, total)
 
-    _write_mission(
+    unmatched = _write_mission(
         mission_dir, frames, {r: np.asarray(c) for r, c in clocks.items()},
         max_points, sync_tolerance, progress_cb,
     )
@@ -150,7 +152,7 @@ def extract_bag_to_mnt(
         note = f"{topic} ({count} message(s) could not be read: {reason})"
         skipped.append(note)
         warnings.warn(f"{bag_info.path.name}: {note}", UserWarning, stacklevel=2)
-    _write_metadata(mission_dir, bag_info.path, dropped)
+    _write_metadata(mission_dir, bag_info.path, dropped, unmatched)
     return skipped
 
 
@@ -194,10 +196,10 @@ def export_to_mnt(
         frames["odom"] = list(data)
         clocks["odom"] = _load_clock(odom_dir, len(data))
 
-    _write_mission(
+    unmatched = _write_mission(
         mission_dir, frames, clocks, config.max_points, config.sync_tolerance, progress_cb
     )
-    _write_metadata(mission_dir, seq_dir)
+    _write_metadata(mission_dir, seq_dir, unmatched=unmatched)
 
 
 # ── Write helpers ──────────────────────────────────────────────────────────────
@@ -256,12 +258,14 @@ def _frame_indices(
 ) -> tuple[str, dict[str, np.ndarray | None]]:
     """For each role, which of its messages goes with each reference frame.
 
-    Returns the reference role and ``{role: indices}`` (``None``: the role is
-    already one message per reference frame).
+    Returns the reference role, ``{role: indices}`` (``None``: the role is
+    already one message per reference frame) and the number of reference
+    frames left out because a role has no message within *tolerance* of them.
     """
     present = [r for r in ("points", "image", "odom") if counts[r]]
     ref = present[0]
     picks: dict[str, np.ndarray | None] = {ref: None}
+    unmatched = np.zeros(counts[ref], dtype=bool)  # no message of some role near
     for role in present[1:]:
         ref_clock, clock = clocks[ref], clocks[role]
         if ref_clock is None or clock is None:
@@ -279,16 +283,21 @@ def _frame_indices(
             np.abs(clock[prv] - ref_clock) <= np.abs(clock[nxt] - ref_clock), prv, nxt
         )
         gap = np.abs(clock[idx] - ref_clock)
-        far = np.flatnonzero(gap > tolerance)
-        if len(far):
+        far = gap > tolerance
+        if far.all():
             raise ValueError(
                 f"The {role} role has no message within sync_tolerance="
-                f"{tolerance} s of {len(far)} {ref} frame(s) (the first: frame "
-                f"{far[0]}, {gap[far[0]]:.3f} s away). Raise sync_tolerance, or "
-                f"export without that role."
+                f"{tolerance} s of any {ref} frame (the first: {gap[0]:.3f} s "
+                f"away). Raise sync_tolerance, or export without that role."
             )
+        unmatched |= far
         picks[role] = idx
-    return ref, picks
+    if unmatched.any():
+        kept = np.flatnonzero(~unmatched)
+        picks = {
+            r: kept if i is None else i[kept] for r, i in picks.items()
+        }
+    return ref, picks, int(unmatched.sum())
 
 
 def _write_mission(
@@ -298,14 +307,15 @@ def _write_mission(
     max_points: int | None,
     tolerance: float,
     progress_cb,
-) -> None:
+) -> int:
     """Write the roles on the reference clock. Everything is checked before the
-    first file is written."""
+    first file is written. Returns the number of reference frames left out for
+    want of a message of another role within the tolerance."""
     counts = {r: len(f) for r, f in frames.items()}
     if not any(counts.values()):
         mission_dir.mkdir(parents=True, exist_ok=True)
-        return
-    ref, picks = _frame_indices(clocks, counts, tolerance)
+        return 0
+    ref, picks, unmatched = _frame_indices(clocks, counts, tolerance)
     if frames["image"]:
         _check_images(frames["image"])
     odom = None
@@ -321,6 +331,14 @@ def _write_mission(
         idx = picks[role]
         return frames[role] if idx is None else [frames[role][i] for i in idx]
 
+    if unmatched:
+        warnings.warn(
+            f"{unmatched} {ref} frame(s) left out: another role has no message "
+            f"within sync_tolerance={tolerance} s of them.",
+            UserWarning,
+            stacklevel=3,
+        )
+
     mission_dir.mkdir(parents=True, exist_ok=True)
     if frames["points"]:
         _write_points(mission_dir, pick("points"), max_points, progress_cb)
@@ -331,9 +349,12 @@ def _write_mission(
         clock = clocks[ref]
         if clock is None:
             clock = np.arange(counts[ref], dtype=np.float64)
+        if picks[ref] is not None:
+            clock = clock[picks[ref]]
         _write_trajectory(
             mission_dir, clock, odom if idx is None else odom[idx], progress_cb
         )
+    return unmatched
 
 
 def _write_points(
@@ -443,7 +464,7 @@ def _load_channel_odom(channel_dir: Path, channel_cfg: dict) -> np.ndarray:
 
 
 def _write_metadata(
-    mission_dir: Path, source: Path, dropped: dict | None = None
+    mission_dir: Path, source: Path, dropped: dict | None = None, unmatched: int = 0
 ) -> None:
     import yaml
     meta: dict = {"source": str(source)}
@@ -452,5 +473,7 @@ def _write_metadata(
             topic: {"count": count, "reason": reason}
             for topic, (count, reason) in sorted(dropped.items())
         }
+    if unmatched:
+        meta["unmatched_frames"] = unmatched  # reference frames left out
     with open(mission_dir / "metadata.yaml", "w") as f:
         yaml.dump(meta, f, default_flow_style=False)

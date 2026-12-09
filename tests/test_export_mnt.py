@@ -178,11 +178,56 @@ def test_roles_are_written_on_the_reference_clock_from_the_sequence(tmp_path):
     np.testing.assert_allclose(_zarr(m, "trajectory.zarr", "timestamps.zarr"), 1.0 + 0.1 * np.arange(5))
 
 
-def test_a_role_with_no_sample_near_a_reference_frame_is_refused(tmp_path):
-    seq = _sequence(tmp_path / "seq", n_odom=10)  # poses stop at 1.18 s, clouds go to 1.4 s
+def test_a_reference_frame_with_no_sample_near_it_is_left_out(tmp_path):
+    """Review 2026-12-09, relecture: poses stop at 1.18 s, clouds go to 1.4 s:
+    the two last frames are left out, with a warning and a count."""
+    seq = _sequence(tmp_path / "seq", n_odom=10)
+    cfg = MntExportConfig(points_channel="lidar", odometry_channel="odom", sync_tolerance=0.1)
+    with pytest.warns(UserWarning, match="2 points frame"):
+        export_to_mnt(seq, tmp_path / "m", cfg)
+    m = tmp_path / "m"
+    assert _zarr(m, "points.zarr").shape[0] == 3
+    np.testing.assert_allclose(_zarr(m, "trajectory.zarr", "timestamps.zarr"), 1.0 + 0.1 * np.arange(3))
+    assert yaml.safe_load((m / "metadata.yaml").read_text())["unmatched_frames"] == 2
+
+
+def test_a_role_with_no_sample_near_any_reference_frame_is_refused(tmp_path):
+    seq = _sequence(tmp_path / "seq")
+    np.savetxt(seq / "odom" / "timestamps.txt", 100.0 + 0.02 * np.arange(25))
     cfg = MntExportConfig(points_channel="lidar", odometry_channel="odom", sync_tolerance=0.1)
     with pytest.raises(ValueError, match="sync_tolerance"):
         export_to_mnt(seq, tmp_path / "m", cfg)
+
+
+def test_mnt_only_run_uses_the_configured_tolerance_and_reports_unreadable(tmp_path):
+    """Review 2026-12-09, relecture: run_extraction(output_dir=None) passes
+    sync_tolerance on and returns the messages it could not read."""
+    from apairo_ros.runner import run_extraction
+
+    bag = read_bag_info(_lidar_odom_bag(tmp_path / "bag", n_lidar=10, n_odom=1))
+    cfg = MntExportConfig(
+        points_channel="lidar", odometry_channel="odom",
+        sync_tolerance=2.0, output_dir=tmp_path / "m",
+    )
+    res = run_extraction([bag], ["/lidar", "/odom"], None, mnt_config=cfg, workers=1)
+    assert res[0][2] is None
+    assert _zarr(tmp_path / "m" / "bag", "points.zarr").shape[0] == 10
+
+
+def test_mnt_only_run_reports_a_truncated_cloud(tmp_path):
+    """Review 2026-12-09, relecture: the unreadable message of a MNT-only run
+    comes back in the run's result, not only in a worker's stderr."""
+    from apairo_ros.runner import run_extraction
+
+    msgs = [_cloud_msg(_TS, "ros2", T0 + k * 10**8) for k in range(3)]
+    msgs[1] = dataclasses.replace(msgs[1], data=msgs[1].data[:-1])
+    events = [("/lidar", T0 + k * 10**8, m) for k, m in enumerate(msgs)]
+    bag = read_bag_info(_write_ros2_bag(tmp_path / "bag", events))
+    cfg = MntExportConfig(points_channel="lidar", output_dir=tmp_path / "m")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = run_extraction([bag], ["/lidar"], None, mnt_config=cfg, workers=1)
+    assert "could not be read" in res[0][1][0]
 
 
 def test_images_that_cannot_be_stored_as_jpeg_are_refused_before_any_write(tmp_path):
