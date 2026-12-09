@@ -46,8 +46,9 @@ def extract_bag(
 
     Raises:
         ValueError: The sequence directory would be the bag itself (a ROS 2
-            bag extracted into its own parent directory), or two selected
-            topics map to the same channel name.
+            bag extracted into its own parent directory), the sequence already
+            holds the extraction of another bag, or two selected topics map to
+            the same channel name.
     """
     seq_dir = output_dir / sequence_name(bag_info.path)
     bag_real = bag_info.path.resolve()
@@ -70,6 +71,11 @@ def extract_bag(
             f"Several topics would be written to the same channel directory "
             f"({detail}). Extract them in separate runs."
         )
+    if not available:
+        # Nothing to read: opening the bag with no connection selected would
+        # read all of it, and a sequence extracted earlier must stay as it is.
+        return seq_dir, list(missing)
+    _refuse_other_bag(seq_dir, bag_real)
     created = not seq_dir.exists()
     seq_dir.mkdir(parents=True, exist_ok=True)
     # Channel directories this run writes: emptied of an earlier extraction's
@@ -104,6 +110,27 @@ def extract_bag(
         if created and seq_dir.is_dir() and not any(seq_dir.iterdir()):
             seq_dir.rmdir()
         raise
+
+
+def _refuse_other_bag(seq_dir: Path, bag_real: Path) -> None:
+    """Refuse to extend a sequence that holds another bag's extraction."""
+    import yaml
+
+    meta_path = seq_dir / "metadata.yaml"
+    if not meta_path.is_file():
+        return
+    try:
+        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+        earlier = Path(str(meta["bag"]))
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return  # not one of ours: nothing to compare with
+    if earlier.resolve() != bag_real:
+        raise ValueError(
+            f"The sequence '{seq_dir.name}' already holds an extraction of "
+            f"{earlier}: extracting {bag_real} into it would mix two "
+            f"recordings. Choose another output directory, or remove "
+            f"{seq_dir} to replace it."
+        )
 
 
 def _extract(
