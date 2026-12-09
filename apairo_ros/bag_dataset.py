@@ -71,6 +71,10 @@ class BagDataset(StreamDataset):
         stamp: ``"receive"`` (default) stamps a message with the time the bag
             recorded it, as the extractor does; ``"header"`` uses the
             message's ``header.stamp`` (messages are then sorted by it).
+        typestore: Name of the message types to read a bag that holds no
+            definitions with (a ROS 2 sqlite3 bag recorded before Iron), a
+            ``rosbags.typesys.Stores`` value such as ``"ros2_foxy"``. Default
+            ``"ros2_humble"``; a bag with definitions ignores it.
 
     Raises:
         FileNotFoundError: If *path* does not exist.
@@ -84,8 +88,9 @@ class BagDataset(StreamDataset):
         topics: dict[str, str] | list[str] | None = None,
         *,
         stamp: str = "receive",
+        typestore: str | None = None,
     ) -> None:
-        from rosbags.highlevel import AnyReader
+        from apairo_ros.bag import open_reader
 
         path = Path(path)
         if not path.exists():
@@ -93,7 +98,7 @@ class BagDataset(StreamDataset):
         if stamp not in ("receive", "header"):
             raise ValueError(f"stamp must be 'receive' or 'header', got {stamp!r}.")
 
-        with AnyReader([path]) as reader:
+        with open_reader(path, typestore) as reader:
             msgtypes: dict[str, str] = {}
             for conn in reader.connections:
                 msgtypes.setdefault(conn.topic, conn.msgtype)

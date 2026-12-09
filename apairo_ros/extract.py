@@ -27,6 +27,7 @@ from apairo_ros.bag import (
 from apairo_ros.converters import (
     convert_message,
     is_frame_type,
+    is_supported_msgtype,
     pointcloud2_field_names,
     msgtype_short,
 )
@@ -48,7 +49,8 @@ def extract_bag(
 
     Returns:
         (seq_dir, skipped_topics) where skipped_topics were missing or
-        unsupported. A topic some of whose messages could not be read is
+        unsupported; an unsupported one reads ``/topic (Type: reason)`` and
+        is in metadata.yaml under ``skipped_topics``. A topic some of whose messages could not be read is
         listed too, with the count and the reason: its channel holds the
         others.
 
@@ -194,7 +196,7 @@ def _extract(
     dropped: dict,
     retire,
 ) -> tuple[Path, list[str]]:
-    from rosbags.highlevel import AnyReader
+    from apairo_ros.bag import open_reader
 
     total = sum(t.msgcount for t in bag_info.topics if t.name in set(available))
 
@@ -219,7 +221,7 @@ def _extract(
     tf_produced: set[str] = set()
     done = 0
 
-    with AnyReader([bag_info.path]) as reader:
+    with open_reader(bag_info.path, bag_info.typestore) as reader:
         topic_conns: dict[str, list] = {}
         for conn in reader.connections:
             if conn.topic in available:
@@ -288,6 +290,7 @@ def _extract(
     # Frame .npy files are already written; here we only flush their sidecar
     # files (timestamps, metadata) and stack/write the buffered seq topics.
     skipped: list[str] = list(missing)
+    skipped_why: dict[str, str] = {}  # topic -> type and reason, for metadata.yaml
 
     for topic in available:
         if topic in tf_topics:
@@ -316,7 +319,12 @@ def _extract(
             register_raw_channel(seq_dir, dir_name, "npy", frame=frame_ids.get(topic) or None)
 
         else:
-            skipped.append(topic)
+            reason = (
+                "no message could be read" if is_supported_msgtype(msgtype)
+                else "not a type apairo_ros converts"
+            )
+            skipped_why[topic] = f"{msgtype_short(msgtype)}: {reason}"
+            skipped.append(f"{topic} ({skipped_why[topic]})")
             retire(channel_dir)  # an earlier run's frames are not this bag's
 
     for topic in missing:
@@ -327,12 +335,12 @@ def _extract(
     # Messages that could not be read, on topics that otherwise were: the
     # channel is short of them, so say how many and why.
     for topic, (count, reason) in sorted(dropped.items()):
-        if topic in skipped:
+        if topic in skipped_why or topic in skipped:
             continue
         note = f"{topic} ({count} message(s) could not be read: {reason})"
         skipped.append(note)
         warnings.warn(f"{bag_info.path.name}: {note}", UserWarning, stacklevel=3)
-    _write_sequence_metadata(seq_dir, bag_info, dropped)
+    _write_sequence_metadata(seq_dir, bag_info, dropped, skipped_why)
 
     return seq_dir, skipped
 
@@ -458,7 +466,8 @@ def _write_channel_metadata(
 
 
 def _write_sequence_metadata(
-    seq_dir: Path, bag_info: BagInfo, dropped: dict | None = None
+    seq_dir: Path, bag_info: BagInfo, dropped: dict | None = None,
+    skipped: dict | None = None,
 ) -> None:
     import yaml
     from apairo.core.config import config_exists, read_config
@@ -479,5 +488,7 @@ def _write_sequence_metadata(
             topic: {"count": count, "reason": reason}
             for topic, (count, reason) in sorted(dropped.items())
         }
+    if skipped:
+        meta["skipped_topics"] = dict(sorted(skipped.items()))
     with open(seq_dir / "metadata.yaml", "w") as f:
         yaml.dump(meta, f, default_flow_style=False)

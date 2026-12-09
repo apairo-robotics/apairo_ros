@@ -100,7 +100,7 @@ def extract_bag_to_mnt(
             not a pose, or a role has no message near a reference frame.
         TypeError: An image topic is not 8-bit.
     """
-    from rosbags.highlevel import AnyReader
+    from apairo_ros.bag import open_reader
     from apairo_ros.converters import convert_message, msgtype_short
 
     _refuse_bag_dir(mission_dir)
@@ -115,7 +115,7 @@ def extract_bag_to_mnt(
     dropped: dict[str, tuple[int, str]] = {}
 
     # AnyReader, as extract_bag: a ROS1 file or a ROS2 directory.
-    with AnyReader([bag_info.path]) as reader:
+    with open_reader(bag_info.path, bag_info.typestore) as reader:
         conns = [c for c in reader.connections if c.topic in wanted]
         for conn in conns:
             if conn.topic == odometry_topic:

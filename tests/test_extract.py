@@ -61,7 +61,7 @@ def test_unsupported_and_missing_topics_are_skipped(tiny_bag, tmp_path):
     _, (seq_dir, skipped) = _extract(
         tiny_bag, tmp_path, [LIDAR_TOPIC, CHATTER_TOPIC, "/does_not_exist"]
     )
-    assert CHATTER_TOPIC in skipped          # unsupported msgtype
+    assert any(s.startswith(CHATTER_TOPIC) for s in skipped)  # unsupported msgtype
     assert "/does_not_exist" in skipped      # not in bag
     assert not (seq_dir / "chatter").exists()
     assert (seq_dir / "lidar").exists()      # supported topic still extracted
@@ -102,3 +102,12 @@ def test_extract_is_idempotent_across_sessions(tiny_bag, tmp_path):
 
     meta = yaml.safe_load((seq_dir / "metadata.yaml").read_text())
     assert set(meta["channels"]) == {"lidar", "imu"}
+
+
+def test_skipped_topic_says_its_type_and_reason(tiny_bag, tmp_path):
+    """Friction F-42, cas concrets 2026-12-09."""
+    _, (seq_dir, skipped) = _extract(tiny_bag, tmp_path, [LIDAR_TOPIC, CHATTER_TOPIC])
+    assert any(s.startswith(CHATTER_TOPIC) and "not a type apairo_ros converts" in s
+               for s in skipped)
+    meta = yaml.safe_load((seq_dir / "metadata.yaml").read_text())
+    assert "not a type apairo_ros converts" in meta["skipped_topics"][CHATTER_TOPIC]

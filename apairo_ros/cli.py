@@ -891,7 +891,9 @@ def interactive() -> int:
 # ── Headless CLI ──────────────────────────────────────────────────────────────
 
 
-def _load_bags(input_dir: Path, names: Optional[list[str]]) -> list[BagInfo]:
+def _load_bags(
+    input_dir: Path, names: Optional[list[str]], typestore: Optional[str] = None
+) -> list[BagInfo]:
     """Discover and read bags under ``input_dir``, optionally filtered by name."""
     paths = find_bags(input_dir)
     if names:
@@ -907,7 +909,7 @@ def _load_bags(input_dir: Path, names: Optional[list[str]]) -> list[BagInfo]:
     bags: list[BagInfo] = []
     for p in paths:
         try:
-            bags.append(read_bag_info(p))
+            bags.append(read_bag_info(p, typestore))
         except Exception as exc:  # noqa: BLE001
             console.print(f"[red]Error reading {p.name}:[/red] {exc}")
     return bags
@@ -998,7 +1000,7 @@ def _run_headless(args: argparse.Namespace) -> int:
         return 2
 
     with console.status(f"[dim]Reading bags in {input_dir}…[/dim]"):
-        bags = _load_bags(input_dir, args.bags)
+        bags = _load_bags(input_dir, args.bags, args.typestore)
     if not bags:
         console.print("[red]No readable bags found.[/red]")
         return 1
@@ -1081,6 +1083,9 @@ def _build_parser(prog: str = "apairo-extractor") -> argparse.ArgumentParser:
     p.add_argument("-t", "--topics", nargs="+", metavar="TOPIC", help="ROS topics to extract")
     p.add_argument("-w", "--workers", type=int, help="Parallel workers (default: auto)")
     p.add_argument("--bags", nargs="+", metavar="NAME", help="Only these bag names/stems (default: all found)")
+    p.add_argument("--typestore", metavar="NAME",
+                   help="Message types for a ROS 2 sqlite3 bag that holds no definitions "
+                        "(recorded before Iron), e.g. ros2_foxy (default: ros2_humble)")
     p.add_argument("-l", "--list", action="store_true", help="List bags and topics, then exit")
     p.add_argument("--preprocess-dir", help="Directory containing apairo preprocessor classes")
     p.add_argument(
