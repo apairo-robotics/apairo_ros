@@ -75,6 +75,12 @@ reproduction.
   channel gave a wrong trajectory without error).
 - `LiveSource` bounds the buffers of the non-reference channels by
   `max_buffer` when the reference is silent; `ChainNode` accepts `max_buffer`.
+- `/tf` edge channels declare `stamp: header` in their `metadata.yaml`: an
+  edge keeps the transform's own `header.stamp`, while the other channels are
+  stamped at reception (README, Transforms).
+- `LiveSource` and `ChainNode` give the frames of `Chain.on(source)`, which
+  now reads only the channels the chain needs (apairo 0.11.1). A channel the
+  outputs do not read no longer changes which frames come out live.
 
 ## [0.1.1] - 2026-11-10
 
