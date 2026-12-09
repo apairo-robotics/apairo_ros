@@ -850,7 +850,8 @@ def interactive() -> int:
             elif action == "workers":
                 state = "WORKERS"
             elif action == "output":
-                state = "OUTPUT_DIR"
+                # MNT only has no apairo output directory: its one is the MNT's
+                state = "MNT_CONFIG" if mnt_only else "OUTPUT_DIR"
             elif action == "mnt":
                 state = "MNT_CHOICE"
             elif action == "preprocess":

@@ -402,6 +402,29 @@ def test_tui_mnt_only_chosen_late_writes_no_apairo_dataset(tmp_path, monkeypatch
     assert output_dir is None and mnt_config.points_channel == "lidar"
 
 
+def test_tui_changing_the_output_of_a_mnt_only_run_writes_no_apairo_dataset(
+    tmp_path, monkeypatch
+):
+    """Review 2026-12-09, relecture: 'Change output directory' on the
+    confirmation screen of a MNT-only run asked for an apairo directory and
+    turned the run into an apairo extraction."""
+    from apairo_ros.bag import read_bag_info, find_bags
+
+    src = _bags_dir(tmp_path, names=("a",))
+    calls = []
+    bag = read_bag_info(find_bags(src)[0])
+    answers = [
+        str(src), [bag], [LIDAR_TOPIC],
+        "skip", "mnt", "lidar", "(none)", "(none)", str(tmp_path / "mnt"),
+        "output",  # CONFIRM
+        "lidar", "(none)", "(none)", str(tmp_path / "mnt2"),
+        "go",
+    ]
+    _drive_tui(monkeypatch, tmp_path, answers, lambda *a, **k: calls.append(a) or 0)
+    (_, _, _, output_dir, mnt_config), = calls
+    assert output_dir is None and mnt_config.output_dir == tmp_path / "mnt2"
+
+
 def test_tui_returning_to_the_topics_does_not_crash_and_failures_are_returned(
     tmp_path, monkeypatch
 ):
