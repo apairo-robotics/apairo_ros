@@ -82,6 +82,16 @@ reproduction.
   now reads only the channels the chain needs (apairo 0.11.1). A channel the
   outputs do not read no longer changes which frames come out live.
 
+### From running on public datasets (2026-12-09)
+
+- `BagDataset`, `read_bag_info` (and so the extraction) now read a ROS 2
+  sqlite3 bag that holds no message definitions (recorded before Iron):
+  rosbags gets a default typestore, `ros2_humble` unless `typestore=` (or
+  `--typestore`) names another.
+- A topic skipped at extraction is listed with its type and the reason
+  (`/battery (BatteryState: not a type apairo_ros converts)`) and recorded
+  under `skipped_topics` in the sequence's `metadata.yaml`.
+
 ## [0.1.1] - 2026-11-10
 
 A code review of 0.1.0 found messages converted to the wrong values without an
