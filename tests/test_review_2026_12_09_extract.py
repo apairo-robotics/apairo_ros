@@ -241,3 +241,198 @@ def test_a_killed_worker_fails_its_bags_and_the_dataset_is_finalized(tmp_path, m
     assert sorted(by_name) == ["a.bag", "b.bag"] == sorted(seen)
     assert by_name["b.bag"] and "BrokenProcessPool" in by_name["b.bag"]
     assert (tmp_path / "out" / ".apairo" / "dataset.yaml").is_file()
+
+
+# ── command line ──────────────────────────────────────────────────────────────
+
+
+def _exit_code(argv) -> int:
+    from apairo_ros.cli import main
+
+    try:
+        main(argv)
+    except SystemExit as exc:
+        return exc.code or 0
+    return 0
+
+
+def _bags_dir(tmp_path, fmt="ros1", names=("a", "b")):
+    src = tmp_path / "bags"
+    for n in names:
+        write_tiny_bag(src / (f"{n}.bag" if fmt == "ros1" else n), fmt)
+    return src
+
+
+_PP_SRC = '''
+import numpy as np
+from apairo import FramePreprocessor
+
+class Centroid(FramePreprocessor):
+    input_keys = ["points"]
+    output_key = "centroid"
+    def __call__(self, sample):
+        return np.mean(sample.data["points"], axis=0)
+'''
+
+
+def test_cli_refuses_a_preprocessor_output_named_like_an_extracted_channel(tmp_path):
+    """Review 2026-12-09 (ROS-02): output=<extracted channel> replaced the raw
+    frames and the command ended with code 0."""
+    src = _bags_dir(tmp_path)
+    pp = tmp_path / "pp"
+    pp.mkdir()
+    (pp / "mypp.py").write_text(_PP_SRC)
+    code = _exit_code([
+        "-i", str(src), "-t", LIDAR_TOPIC, "-o", str(tmp_path / "out"), "-w", "1",
+        "--preprocess-dir", str(pp), "--preprocess", "mypp.Centroid:points=lidar,output=lidar",
+    ])
+    assert code == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_refuses_an_unknown_preprocessor_input(tmp_path):
+    """Review 2026-12-09 (ROS-02): a mapping key that is not an input is an error."""
+    src = _bags_dir(tmp_path)
+    pp = tmp_path / "pp"
+    pp.mkdir()
+    (pp / "mypp.py").write_text(_PP_SRC)
+    assert _exit_code([
+        "-i", str(src), "-t", LIDAR_TOPIC, "-o", str(tmp_path / "out"),
+        "--preprocess-dir", str(pp), "--preprocess", "mypp.Centroid:point=lidar",
+    ]) == 2
+
+
+@pytest.mark.parametrize("flag", ["--points", "--image", "--odom"])
+def test_cli_refuses_an_mnt_role_that_names_no_channel(tmp_path, flag):
+    """Review 2026-12-09 (ROS-22, ROS-20): a role matching no extracted channel
+    gave an empty mission, "Done!" and exit code 0."""
+    src = _bags_dir(tmp_path)
+    mnt = tmp_path / "mnt"
+    argv = ["-i", str(src), "-t", LIDAR_TOPIC, "--mnt-output", str(mnt)]
+    assert _exit_code(argv + [flag, "/lidar"]) == 2  # a topic, not a channel
+    assert _exit_code(argv + [flag, "foo"]) == 2
+    assert not mnt.exists()
+
+
+def test_cli_bags_filter_names_only_what_exists(tmp_path):
+    """Review 2026-12-09 (ROS-20): an unknown name next to a known one was
+    ignored, and 'run_1' matched the ROS 2 bags 'run_1.0' and 'run_1.1'."""
+    src = _bags_dir(tmp_path, "ros2", names=("run_1.0", "run_1.1", "other"))
+    base = ["-i", str(src), "-t", LIDAR_TOPIC, "-w", "1"]
+    assert _exit_code(base + ["-o", str(tmp_path / "o1"), "--bags", "other", "run_1.O"]) == 2
+    assert _exit_code(base + ["-o", str(tmp_path / "o2"), "--bags", "run_1"]) == 2
+    assert _exit_code(base + ["-o", str(tmp_path / "o3"), "--bags", "run_1.0"]) == 0
+    assert sorted(p.name for p in (tmp_path / "o3").iterdir() if p.name != ".apairo") == ["run_1.0"]
+
+
+def test_cli_options_without_input_are_a_usage_error(tmp_path):
+    """Review 2026-12-09 (ROS-20): -o and -t without --input started the TUI
+    and were lost."""
+    assert _exit_code(["-o", str(tmp_path / "out"), "-t", LIDAR_TOPIC]) == 2
+
+
+def test_cli_interrupt_exits_130(tmp_path, monkeypatch):
+    """Review 2026-12-09 (ROS-19): Ctrl+C ended with code 0."""
+    import apairo_ros.cli as cli
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run_extraction", interrupted)
+    src = _bags_dir(tmp_path)
+    assert _exit_code(["-i", str(src), "-t", LIDAR_TOPIC, "-o", str(tmp_path / "out")]) == 130
+
+
+# ── TUI state machine, driven by scripted answers ─────────────────────────────
+
+
+def _drive_tui(monkeypatch, tmp_path, answers, run):
+    """Run ``cli.interactive()`` answering each prompt from ``answers`` in
+    order; ``run`` replaces the extraction itself."""
+    import questionary
+
+    import apairo_ros.cli as cli
+
+    script = list(answers)
+
+    def prompt(kind):
+        def make(message, *args, **kwargs):
+            choices = kwargs.get("choices", [])
+            values = [
+                c.value if isinstance(c, questionary.Choice) else c
+                for c in choices if not isinstance(c, questionary.Separator)
+            ]
+            default = kwargs.get("default")
+            if kind == "select" and default is not None and default not in values:
+                raise ValueError(f"Invalid `default` value passed: {default!r}")
+
+            class _Q:
+                def ask(self_inner):
+                    return script.pop(0)
+            return _Q()
+        return make
+
+    for kind in ("select", "path", "text", "checkbox", "confirm"):
+        monkeypatch.setattr(cli.questionary, kind, prompt(kind))
+    monkeypatch.setattr(cli, "_run_extraction", run)
+    result = cli.interactive()
+    assert script == []  # every answer was used
+    return result
+
+
+def test_tui_mnt_only_chosen_late_writes_no_apairo_dataset(tmp_path, monkeypatch):
+    """Review 2026-12-09 (ROS-16): 'MNT only' picked from the confirmation
+    screen still passed the apairo output directory, so 8 .npy were written."""
+    src = _bags_dir(tmp_path, names=("a",))
+    calls = []
+    from apairo_ros.bag import read_bag_info, find_bags
+
+    bag = read_bag_info(find_bags(src)[0])
+    answers = [
+        str(src), [bag], [LIDAR_TOPIC],
+        "skip", "apairo", str(tmp_path / "out"), "mnt",  # CONFIRM: change MNT
+        "mnt", "lidar", "(none)", "(none)", str(tmp_path / "mnt"),
+        "go",
+    ]
+    failed = _drive_tui(monkeypatch, tmp_path, answers, lambda *a, **k: calls.append(a) or 0)
+    assert failed == 0
+    (_, _, _, output_dir, mnt_config), = calls
+    assert output_dir is None and mnt_config.points_channel == "lidar"
+
+
+def test_tui_returning_to_the_topics_does_not_crash_and_failures_are_returned(
+    tmp_path, monkeypatch
+):
+    """Review 2026-12-09 (ROS-16): a role whose channel left the topic list
+    crashed the next MNT screen; a refused run (ValueError) ended the session;
+    failed bags ended with code 0."""
+    from apairo_ros.bag import read_bag_info, find_bags
+
+    src = _bags_dir(tmp_path, names=("a",))
+    bag = read_bag_info(find_bags(src)[0])
+    runs = []
+
+    def run(*a, **k):
+        runs.append(a)
+        if len(runs) == 1:
+            raise ValueError("Several bags would be extracted to the same sequence")
+        return 1
+
+    answers = [
+        str(src), [bag], [LIDAR_TOPIC],
+        "skip", "mnt", "lidar", "(none)", "(none)", str(tmp_path / "mnt"),
+        "go",                                    # refused: back on CONFIRM
+        "topics", [IMU_TOPIC],
+        "skip", "both", "(none)", "(none)", "(none)", str(tmp_path / "mnt"),
+        str(tmp_path / "out"),
+        "go",
+    ]
+    assert _drive_tui(monkeypatch, tmp_path, answers, run) == 1
+    assert len(runs) == 2
+
+
+def test_main_exits_1_when_a_tui_bag_failed(monkeypatch):
+    import apairo_ros.cli as cli
+
+    monkeypatch.setattr(cli, "interactive", lambda: 2)
+    assert _exit_code([]) == 1

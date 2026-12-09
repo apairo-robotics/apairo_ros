@@ -37,6 +37,41 @@ BagDoneFn = Callable[[str, list, Optional[str]], None]
 BagResult = tuple[str, list, Optional[str]]
 
 
+def check_mnt_roles(
+    mnt_config: Optional[MntExportConfig],
+    topics: list[str],
+    preprocess_configs=(),
+    mnt_only: bool = False,
+) -> None:
+    """Refuse an MNT role that names no channel this run produces.
+
+    Such a role would be dropped without a word: the mission would lack that
+    data (or be empty) and the run would still end with "Done!".
+
+    Raises:
+        ValueError: A role names neither the channel of a selected topic nor
+            (unless MNT only) the output of a preprocessor.
+    """
+    if mnt_config is None:
+        return
+    produced = [topic_to_dir(t) for t in topics]
+    if not mnt_only:
+        produced += [cfg.output_key for cfg in preprocess_configs]
+    for role, channel in (
+        ("points", mnt_config.points_channel),
+        ("image", mnt_config.image_channel),
+        ("odometry", mnt_config.odometry_channel),
+    ):
+        if channel is not None and channel not in produced:
+            raise ValueError(
+                f"The MNT {role} role names '{channel}', which is not a channel "
+                f"of this run. Channels: {', '.join(produced) or '(none)'}. "
+                f"A channel is its topic with '/' replaced by '_' "
+                f"(e.g. /ouster/points -> ouster_points), and its topic must "
+                f"be in the selected topics."
+            )
+
+
 def topic_for_channel(channel: str | None, topics: list[str]) -> str | None:
     """Reverse-map a channel dir name to its original ROS topic name."""
     if channel is None:
@@ -233,6 +268,7 @@ def run_extraction(
             f"Several bags would be extracted to the same sequence ({detail}). "
             f"Extract them into separate output directories, or rename one."
         )
+    check_mnt_roles(mnt_config, topics, preprocess_configs, mnt_only)
     if not mnt_only:
         output_dir.mkdir(parents=True, exist_ok=True)
     if mnt_config is not None:
