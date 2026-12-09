@@ -340,3 +340,149 @@ def _deployed_on_bag(bag):
         ds = ds.transform("lidar", Compose([Scale(2.0), Jitter()]), in_place=False)
         ds = ds.transform(Score(), in_place=False)
         return ds.inference("score")
+
+
+# ------------------------------------------------------- Review 2026-12-09
+
+
+class Double:
+    """x2 written the cheap way: in the array it is given."""
+
+    def __call__(self, pts):
+        pts *= 2.0
+        return pts
+
+
+def _lidar_chain(tolerance=None, size=3, step=None, method="previous"):
+    msgs = [("lidar", 0.1 * k, np.array([10.0**k])) for k in range(12)]
+    msgs += [("imu", 0.05 + 0.03 * i, np.zeros(6)) for i in range(60)]
+    msgs = [m for m in msgs if not (m[0] == "imu" and 0.5 < m[1] < 1.0)]
+    msgs.sort(key=lambda m: m[1])
+    ds = _recording(msgs).synchronize(
+        reference="lidar", method=method, tolerance=tolerance
+    )
+    if step is not None:
+        ds = ds.transform("lidar", step, in_place=False)
+    ds = ds.window(size=size, reduce=Stack())
+    return msgs, ds.transform("lidar", np.sum, output="score", in_place=False), ds
+
+
+def test_an_in_place_step_is_applied_once_per_message():
+    """Review 2026-12-09 (ROS-06): the kept messages are not re-run through a
+    step that edits its input; each frame equals the recorded chain's."""
+    msgs = [("lidar", 0.1 * k, np.array([10.0**k])) for k in range(12)]
+    rec = _recording(msgs)
+    train = rec.synchronize(reference="lidar").transform(
+        "lidar", Double(), in_place=False
+    )
+    deployed = (
+        train.window(size=3, reduce=Stack())
+        .transform("lidar", np.sum, output="score", in_place=False)
+        .inference("score")
+    )
+    expected = {
+        t: float(np.sum(2.0 * np.array([10.0**k for k in range(max(0, i - 2), i + 1)])))
+        for i, (_, t, _) in enumerate(msgs)
+    }
+    live = LiveSource(deployed)
+    seen = {}
+    for c, t, v in msgs:
+        frame = live.push(c, t, v.copy())
+        if frame is not None:
+            seen[t] = frame.data["score"]
+    assert seen == expected
+
+
+def test_a_channel_the_outputs_do_not_read_still_constrains_the_frames():
+    """Review 2026-12-09 (ROS-07): the imu is silent for 0.5 s; offline its
+    tolerance removes frames. Told about it, LiveSource gives the same frames."""
+    msgs, _, ds = _lidar_chain(tolerance=0.05)
+    deployed = ds.inference("lidar")
+    assert deployed.chain.channels_needed() == ["lidar"]
+    offline = {
+        deployed[i].timestamp: float(np.sum(deployed[i].data["lidar"]))
+        for i in range(len(deployed))
+    }
+    live = LiveSource(deployed, sync_channels=["imu"])
+    seen = {}
+    for c, t, v in msgs:
+        frame = live.push(c, t, v)
+        if frame is not None:
+            seen[t] = float(np.sum(frame.data["lidar"]))
+    assert seen == offline
+    assert len(seen) < sum(1 for m in msgs if m[0] == "lidar")
+
+
+def test_the_clock_going_back_restarts_the_source():
+    """Review 2026-12-09 (ROS-18): a looped bag replays the same messages;
+    every pass gives its frames, with a warning for the jump."""
+    msgs = _messages(n=20)
+    live = LiveSource(_deployed(msgs))
+    counts = []
+    with pytest.warns(RuntimeWarning, match="back"):
+        for _ in range(3):
+            counts.append(
+                sum(live.push(c, t, v) is not None for c, t, v in msgs)
+            )
+    assert counts[1] == counts[0] > 0 and counts[2] == counts[0]
+    assert live.resets == 2
+
+
+def test_a_small_reordering_is_still_a_late_message():
+    live = LiveSource(_deployed(_messages()))
+    live.push("imu", 1.0, np.zeros(6))
+    with pytest.warns(RuntimeWarning, match="older"):
+        live.push("imu", 0.99, np.zeros(6))
+    assert live.late == 1 and live.resets == 0
+
+
+def test_a_silent_reference_does_not_grow_the_other_channels_without_bound():
+    """Review 2026-12-09 (ROS-24): the lidar never speaks."""
+    live = LiveSource(_deployed(_messages()), max_buffer=32)
+    with pytest.warns(RuntimeWarning, match="max_buffer=32"):
+        for i in range(500):
+            live.push("imu", 0.01 * i, np.zeros(6))
+    assert len(live._t["imu"]) <= 32
+    assert live.overflowed > 0
+
+
+def test_chain_node_counts_a_message_it_cannot_read():
+    """Review 2026-12-09 (ROS-15): a truncated cloud is counted and skipped,
+    as BagDataset does; the next message goes through."""
+    from types import SimpleNamespace as NS
+
+    node, frames = FakeNode(), []
+    chain_msgs = [("lidar", 0.1 * i, np.ones((2, 3))) for i in range(4)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        deployed = (
+            _recording(chain_msgs).synchronize(reference="lidar").inference("lidar")
+        )
+
+    class PointCloud2:
+        __msgtype__ = "sensor_msgs/msg/PointCloud2"
+
+    cn = ChainNode(
+        node,
+        deployed,
+        topics={"lidar": ("/lidar", PointCloud2)},
+        on_output=frames.append,
+    )
+
+    def cloud(n_bytes):
+        field = [NS(name=n, offset=4 * k, datatype=7, count=1) for k, n in enumerate("xyz")]
+        return NS(
+            header=NS(stamp=NS(sec=0, nanosec=0)), height=1, width=2,
+            fields=field, is_bigendian=False, point_step=12, row_step=24,
+            data=np.zeros(n_bytes, np.uint8), is_dense=True,
+        )
+
+    node.clock.t = 1.0
+    node.subs["/lidar"](cloud(24))
+    node.clock.t = 1.1
+    with pytest.warns(UserWarning, match="/lidar"):
+        node.subs["/lidar"](cloud(20))
+    node.clock.t = 1.2
+    node.subs["/lidar"](cloud(24))
+    assert len(frames) == 2
+    assert cn.dropped["/lidar"][0] == 1
