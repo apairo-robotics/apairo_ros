@@ -85,7 +85,7 @@ def extract_bag(
         # Nothing to read: opening the bag with no connection selected would
         # read all of it, and a sequence extracted earlier must stay as it is.
         return seq_dir, list(missing)
-    _refuse_other_bag(seq_dir, bag_real)
+    _refuse_other_bag(seq_dir, bag_info)
     created = not seq_dir.exists()
     seq_dir.mkdir(parents=True, exist_ok=True)
     # Channel directories this run writes. What an earlier extraction left in
@@ -164,8 +164,13 @@ def extract_bag(
     return result
 
 
-def _refuse_other_bag(seq_dir: Path, bag_real: Path) -> None:
-    """Refuse to extend a sequence that holds another bag's extraction."""
+def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
+    """Refuse to extend a sequence that holds another bag's extraction.
+
+    An earlier path that is relative (written by an older version) means
+    nothing from another directory: the bag is then the same when its name,
+    message count and duration are.
+    """
     import yaml
 
     meta_path = seq_dir / "metadata.yaml"
@@ -176,7 +181,16 @@ def _refuse_other_bag(seq_dir: Path, bag_real: Path) -> None:
         earlier = Path(str(meta["bag"]))
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return  # not one of ours: nothing to compare with
-    if earlier.resolve() != bag_real:
+    bag_real = bag_info.path.resolve()
+    if earlier.is_absolute() or earlier.exists():
+        same = earlier.resolve() == bag_real
+    else:
+        same = (
+            earlier.name == bag_info.path.name
+            and meta.get("message_count") == bag_info.message_count
+            and abs(float(meta.get("duration_s", -1)) - bag_info.duration_s) < 1e-3
+        )
+    if not same:
         raise ValueError(
             f"The sequence '{seq_dir.name}' already holds an extraction of "
             f"{earlier}: extracting {bag_real} into it would mix two "
@@ -477,7 +491,7 @@ def _write_sequence_metadata(
         channels = sorted(read_config(seq_dir).get("channels", {}).keys())
 
     meta = {
-        "bag": str(bag_info.path),
+        "bag": str(bag_info.path.resolve()),
         "duration_s": round(bag_info.duration_s, 3),
         "size_mb": round(bag_info.size_mb, 1),
         "message_count": bag_info.message_count,

@@ -1,6 +1,8 @@
 """Defects found by the Review 2026-12-09 in offline extraction."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import yaml
@@ -484,3 +486,20 @@ def test_a_failed_preprocessor_keeps_the_output_of_the_earlier_run(tmp_path):
     assert not list(seq.glob(".*.earlier"))
     assert "n" in read_config(seq)["channels"]
     assert len(_loadable(tmp_path / "out")) == 2 * LIDAR_COUNT
+
+
+def test_reextracting_from_another_directory_is_not_another_bag(tmp_path, monkeypatch):
+    """Review 2026-12-09, relecture: a bag given by a relative path is the same
+    bag from another working directory; metadata.yaml records it absolute."""
+    write_tiny_bag(tmp_path / "data" / "run.bag", "ros1")
+    monkeypatch.chdir(tmp_path)
+    extract_bag(read_bag_info(Path("data/run.bag")), [LIDAR_TOPIC], tmp_path / "out")
+    meta_path = tmp_path / "out" / "run" / "metadata.yaml"
+    assert Path(yaml.safe_load(meta_path.read_text())["bag"]).is_absolute()
+    monkeypatch.chdir(tmp_path / "data")
+    extract_bag(read_bag_info(Path("run.bag")), [LIDAR_TOPIC], tmp_path / "out")
+    # a metadata.yaml of an earlier version holds the relative path
+    meta = yaml.safe_load(meta_path.read_text())
+    meta["bag"] = "data/run.bag"
+    meta_path.write_text(yaml.dump(meta))
+    extract_bag(read_bag_info(Path("run.bag")), [LIDAR_TOPIC], tmp_path / "out")
