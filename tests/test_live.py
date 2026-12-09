@@ -488,3 +488,30 @@ def test_chain_node_counts_a_message_it_cannot_read():
     node.subs["/lidar"](cloud(24))
     assert len(frames) == 2
     assert cn.dropped["/lidar"][0] == 1
+
+
+def test_a_fast_channel_under_a_long_window_matches_the_offline_frames():
+    """Review 2026-12-09, relecture: a 400 Hz channel holds more than
+    max_buffer messages while the reference speaks; none may be dropped."""
+    rng = np.random.default_rng(0)
+    n = 80
+    msgs = [("lidar", 0.1 * i, rng.normal(size=(5, 3))) for i in range(n)]
+    msgs += [
+        ("imu", 0.0025 * k + 0.001, rng.normal(size=6)) for k in range(int(n * 0.1 / 0.0025))
+    ]
+    msgs.sort(key=lambda m: m[1])
+    ds = (
+        _recording(msgs)
+        .synchronize(reference="lidar", method={"imu": "previous"})
+        .window(size=30, reduce=Stack())
+    )
+    dep = ds.transform(Score(), in_place=False).inference("score")
+    off = {dep[i].timestamp: dep[i].data["score"] for i in range(len(dep))}
+    live, seen = LiveSource(dep), {}
+    for c, t, v in msgs:
+        f = live.push(c, t, v)
+        if f is not None:
+            seen[t] = f.data["score"]
+    assert live.overflowed == 0
+    assert seen.keys() == off.keys()
+    assert all(np.isclose(seen[t], off[t]) for t in off)

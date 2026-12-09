@@ -122,6 +122,8 @@ class LiveSource:
         self._v: dict[str, list[Any]] = {c: [] for c in self.channels}
         self.late = 0  # messages older than the last one on their channel
         self._spare = 0  # oldest reference messages the chain no longer needs
+        # messages of each channel since the reference last spoke
+        self._silent: dict[str, int] = {c: 0 for c in self.channels}
 
     @property
     def outputs(self) -> list[str]:
@@ -164,6 +166,8 @@ class LiveSource:
         if self.reference is not None and channel != self.reference:
             self._bound(channel)
             return None
+        for c in self._silent:
+            self._silent[c] = 0
         self._trim(self._spare)
         if any(not self._t[c] for c in self.channels):
             return None
@@ -198,14 +202,18 @@ class LiveSource:
         for c in self.channels:
             self._t[c].clear()
             self._v[c].clear()
+            self._silent[c] = 0
         self._spare = 0
 
     def _bound(self, channel: str) -> None:
         """Keep at most ``max_buffer`` messages of a channel that is not the
-        reference: they are trimmed only when a reference message arrives."""
-        over = len(self._t[channel]) - self.max_buffer
+        reference since the reference last spoke: the others are trimmed when
+        a reference message arrives, and a window may need them all."""
+        self._silent[channel] += 1
+        over = min(self._silent[channel] - self.max_buffer, len(self._t[channel]))
         if over <= 0:
             return
+        self._silent[channel] -= over
         del self._t[channel][:over], self._v[channel][:over]
         if not self.overflowed:
             warnings.warn(
