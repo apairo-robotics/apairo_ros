@@ -44,7 +44,7 @@ _MNT_PATHS: dict[str, tuple[str, ...]] = {
 
 # What the odometry role accepts: the converters give these [x, y, z, qx, qy,
 # qz, qw].
-_POSE_MSGTYPES = ("Odometry", "PoseStamped")
+_POSE_MSGTYPES = ("Odometry", "PoseStamped", "TFMessage")  # TFMessage: an edge of /tf
 
 if TYPE_CHECKING:
     from apairo_ros.bag import BagInfo
@@ -224,8 +224,8 @@ def _require_pose(msgtype: str | None, what: str) -> None:
     """The odometry role needs [x, y, z, qx, qy, qz, qw] rows."""
     if msgtype is not None and msgtype.split("/")[-1] not in _POSE_MSGTYPES:
         raise ValueError(
-            f"{what}: the odometry role needs a pose (nav_msgs/Odometry or "
-            f"geometry_msgs/PoseStamped), not {msgtype}."
+            f"{what}: the odometry role needs a pose (nav_msgs/Odometry, "
+            f"geometry_msgs/PoseStamped or an edge of /tf), not {msgtype}."
         )
 
 

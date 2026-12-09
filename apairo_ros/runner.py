@@ -62,6 +62,10 @@ def check_mnt_roles(
         ("image", mnt_config.image_channel),
         ("odometry", mnt_config.odometry_channel),
     ):
+        if channel is not None and not mnt_only:
+            # an edge of /tf: '<topic dir>__<parent>__<child>'
+            if any(channel.startswith(topic_to_dir(t) + "__") for t in topics):
+                continue
         if channel is not None and channel not in produced:
             raise ValueError(
                 f"The MNT {role} role names '{channel}', which is not a channel "

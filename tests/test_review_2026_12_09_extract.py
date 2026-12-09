@@ -436,3 +436,19 @@ def test_main_exits_1_when_a_tui_bag_failed(monkeypatch):
 
     monkeypatch.setattr(cli, "interactive", lambda: 2)
     assert _exit_code([]) == 1
+
+
+def test_an_edge_of_tf_is_an_odometry_role(tmp_path):
+    """Review 2026-12-09, relecture: the channel of a /tf edge is a valid MNT
+    odometry role, as it was before the role check."""
+    from conftest import write_tf_bag
+    from apairo_ros.export_mnt import MntExportConfig
+    from apairo_ros.runner import run_extraction
+
+    info = read_bag_info(write_tf_bag(tmp_path / "run.bag", "ros1"))
+    cfg = MntExportConfig(
+        odometry_channel="tf__odom__base_link", output_dir=tmp_path / "mnt"
+    )
+    res = run_extraction([info], ["/tf"], tmp_path / "out", mnt_config=cfg, workers=1)
+    assert res[0][2] is None
+    assert (tmp_path / "mnt" / "run" / "trajectory.zarr").exists()
