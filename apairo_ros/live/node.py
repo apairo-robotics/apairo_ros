@@ -36,7 +36,7 @@ this module does not import ``rclpy`` itself.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
@@ -79,11 +79,10 @@ class ChainNode:
             holding the chain's outputs, stamped with the reference time).
         stamp: ``"receive"`` (default) or ``"header"``.
         qos: QoS profile or history depth passed to ``create_subscription``.
-        history, max_buffer, sync_channels, jump_back: As for
-            :class:`~apairo_ros.live.source.LiveSource`. By default the node
-            gives the same frames as ``Chain.on(source)``, which reads only
-            the required channels; ``sync_channels`` is an explicit option;
-            a channel of ``sync_channels`` needs a topic too.
+        history, max_buffer, jump_back: As for
+            :class:`~apairo_ros.live.source.LiveSource`. The node gives the
+            frames of ``Chain.on(source)``, which reads only the channels the
+            chain needs.
 
     Attributes:
         dropped: ``{topic: [count, first reason]}`` for the messages that
@@ -107,7 +106,6 @@ class ChainNode:
         qos: Any = 10,
         history: int | None = None,
         max_buffer: int = 1024,
-        sync_channels: Iterable[str] = (),
         jump_back: float | None = 1.0,
     ) -> None:
         from apairo_ros.converters import is_supported_msgtype
@@ -118,7 +116,6 @@ class ChainNode:
             chain,
             history=history,
             max_buffer=max_buffer,
-            sync_channels=sync_channels,
             jump_back=jump_back,
         )
         self.dropped: dict[str, list] = {}

@@ -393,24 +393,26 @@ def test_an_in_place_step_is_applied_once_per_message():
     assert seen == expected
 
 
-def test_a_channel_the_outputs_do_not_read_still_constrains_the_frames():
-    """Review 2026-12-09 (ROS-07): the imu is silent for 0.5 s; offline its
-    tolerance removes frames. Told about it, LiveSource gives the same frames."""
+def test_a_channel_the_outputs_do_not_read_gives_the_frames_of_on():
+    """Review 2026-12-09 (ROS-07): the imu, not read by the outputs, is silent
+    for 0.5 s. Chain.on() on the full recording ignores it, like LiveSource,
+    so both give the same frames, which offline training did not all have."""
     msgs, _, ds = _lidar_chain(tolerance=0.05)
     deployed = ds.inference("lidar")
     assert deployed.chain.channels_needed() == ["lidar"]
+    replayed = deployed.chain.on(_recording(msgs))
     offline = {
-        deployed[i].timestamp: float(np.sum(deployed[i].data["lidar"]))
-        for i in range(len(deployed))
+        replayed[i].timestamp: float(np.sum(replayed[i].data["lidar"]))
+        for i in range(len(replayed))
     }
-    live = LiveSource(deployed, sync_channels=["imu"])
+    live = LiveSource(deployed)
     seen = {}
     for c, t, v in msgs:
         frame = live.push(c, t, v)
         if frame is not None:
             seen[t] = float(np.sum(frame.data["lidar"]))
     assert seen == offline
-    assert len(seen) < sum(1 for m in msgs if m[0] == "lidar")
+    assert len(deployed) < len(seen)
 
 
 def test_the_clock_going_back_restarts_the_source():

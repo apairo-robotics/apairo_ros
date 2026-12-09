@@ -13,7 +13,6 @@ subscriptions, and a test can push messages directly.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -62,17 +61,6 @@ class LiveSource:
             than this many reference messages; the oldest are then dropped,
             with a warning, and a window reaching that far differs from the
             recorded one.
-        sync_channels: An explicit option, empty by default. By default the
-            source reads the channels the chain reads, which gives the frames
-            of ``Chain.on(source)`` (restricted to the required channels).
-            Name here the channels the chain was trained on and does not read
-            (its outputs do not need them), but whose messages still decide
-            which frames the recorded chain gives: ``synchronize`` drops a
-            reference message that a channel has no match for within its
-            tolerance, or that precedes the channel's first message. Name them
-            to get the recorded chain's frames and windows; leave them out and
-            the frames are those of a chain that never saw these channels.
-            They need messages pushed like the others.
         jump_back: Seconds. A message older than the last one on its channel
             by more than this is taken for the clock going back (a bag played
             in a loop, a simulator reset), not for a late message: the buffers
@@ -99,7 +87,6 @@ class LiveSource:
         *,
         history: int | None = None,
         max_buffer: int = 1024,
-        sync_channels: Iterable[str] = (),
         jump_back: float | None = 1.0,
     ) -> None:
         chain = getattr(chain, "chain", chain)  # an InferenceView carries its chain
@@ -117,7 +104,7 @@ class LiveSource:
             raise ValueError("The chain does not say which channels it reads.")
         self._chain = chain
         self.reference: str | None = chain.reference
-        wanted = set(channels) | set(sync_channels)
+        wanted = set(channels)
         if self.reference is not None:
             wanted.add(self.reference)
         self.channels: list[str] = sorted(wanted)
