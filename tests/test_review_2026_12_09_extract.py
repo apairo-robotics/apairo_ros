@@ -139,3 +139,76 @@ def test_compressed_depth_32fc1_is_returned_in_metres():
     out = convert_message(msg, "sensor_msgs/msg/CompressedImage")
     assert out.dtype == np.float32
     np.testing.assert_allclose(out, depth, rtol=0.03)
+
+
+# ── preprocessors ─────────────────────────────────────────────────────────────
+
+apairo = pytest.importorskip("apairo")
+
+
+class _Pair(apairo.FramePreprocessor):
+    input_keys = ["points", "other"]
+    output_key = "pair"
+
+    def __call__(self, sample):
+        return np.zeros(1)
+
+
+class _One(apairo.FramePreprocessor):
+    input_keys = ["points"]
+    output_key = "one"
+
+    def __call__(self, sample):
+        return np.zeros(1)
+
+
+def _sequence(root, offset=0.0, n=5, other_n=None):
+    from apairo.core.config import register_raw_channel
+
+    root.mkdir(parents=True)
+    for name, shift, count in (("a", 0.0, n), ("b", offset, other_n or n)):
+        d = root / name
+        d.mkdir()
+        for i in range(count):
+            np.save(d / f"{i:06d}.npy", np.zeros((2, 3), np.float32))
+        np.savetxt(d / "timestamps.txt", 1.7e9 + shift + 0.1 * np.arange(count))
+        register_raw_channel(root, name, "npys")
+    return root
+
+
+def test_the_one_clock_check_compares_instants_at_epoch_times(tmp_path):
+    """Review 2026-12-09 (ROS-11): at epoch times the relative tolerance hid
+    shifts of hours; two channels 0.35 s apart are not on one clock."""
+    from apairo_ros.preprocess import PreprocessConfig, run_preprocessors
+
+    cfg = PreprocessConfig(_Pair, "pair", {"points": "a", "other": "b"})
+    run_preprocessors(_sequence(tmp_path / "same"), [cfg])
+    with pytest.raises(ValueError, match="not on the same clock"):
+        run_preprocessors(_sequence(tmp_path / "shifted", offset=0.35), [cfg])
+
+
+def test_a_preprocessor_cannot_overwrite_an_extracted_channel(tmp_path):
+    """Review 2026-12-09 (ROS-02): output=<extracted channel> replaced the raw
+    frames with the preprocessor's result."""
+    from apairo_ros.preprocess import PreprocessConfig, run_preprocessors
+
+    seq = _sequence(tmp_path / "seq")
+    cfg = PreprocessConfig(_One, "a", {"points": "a"})
+    with pytest.raises(ValueError, match="extracted channel"):
+        run_preprocessors(seq, [cfg])
+    assert np.load(seq / "a" / "000000.npy").shape == (2, 3)
+
+
+def test_a_preprocessor_rerun_leaves_no_frame_of_the_longer_run(tmp_path):
+    """Review 2026-12-09 (ROS-14): a shorter re-run left the extra frames of
+    the earlier output, which no longer matched its timestamps."""
+    from apairo_ros.preprocess import PreprocessConfig, run_preprocessors
+
+    seq = _sequence(tmp_path / "seq", n=5)
+    cfg = PreprocessConfig(_One, "one", {"points": "a"})
+    run_preprocessors(seq, [cfg])
+    for i in (2, 3, 4):
+        (seq / "a" / f"{i:06d}.npy").unlink()
+    np.savetxt(seq / "a" / "timestamps.txt", 1.7e9 + 0.1 * np.arange(2))
+    run_preprocessors(seq, [cfg])
+    assert len(list((seq / "one").glob("*.npy"))) == 2
