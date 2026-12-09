@@ -452,3 +452,35 @@ def test_an_edge_of_tf_is_an_odometry_role(tmp_path):
     res = run_extraction([info], ["/tf"], tmp_path / "out", mnt_config=cfg, workers=1)
     assert res[0][2] is None
     assert (tmp_path / "mnt" / "run" / "trajectory.zarr").exists()
+
+
+def test_a_failed_preprocessor_keeps_the_output_of_the_earlier_run(tmp_path):
+    """Review 2026-12-09, relecture: a second pass that fails leaves the valid
+    output of the first, still declared and loadable."""
+    import warnings
+
+    from apairo import FramePreprocessor
+    from apairo.core.config import read_config
+    from apairo_ros.preprocess import PreprocessConfig, run_preprocessors
+
+    class Good(FramePreprocessor):
+        input_keys = ["lidar"]
+        output_keys = ["n"]
+
+        def __call__(self, s):
+            return s.data["lidar"][:1]
+
+    class Bad(Good):
+        def __call__(self, s):
+            raise RuntimeError("bug")
+
+    warnings.simplefilter("ignore", FutureWarning)
+    seq, _ = extract_bag(_info(tmp_path / "run.bag"), [LIDAR_TOPIC], tmp_path / "out")
+    run_preprocessors(seq, [PreprocessConfig(Good, "n", {"lidar": "lidar"})])
+    before = sorted(p.name for p in (seq / "n").iterdir())
+    with pytest.raises(RuntimeError):
+        run_preprocessors(seq, [PreprocessConfig(Bad, "n", {"lidar": "lidar"})])
+    assert sorted(p.name for p in (seq / "n").iterdir()) == before
+    assert not list(seq.glob(".*.earlier"))
+    assert "n" in read_config(seq)["channels"]
+    assert len(_loadable(tmp_path / "out")) == 2 * LIDAR_COUNT

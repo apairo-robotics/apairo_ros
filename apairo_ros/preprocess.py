@@ -76,12 +76,18 @@ def run_preprocessors(
 
     for cfg in configs:
         out_dir = seq_dir / cfg.output_key
+        existed = out_dir.is_dir()
         out_dir.mkdir(exist_ok=True)
-        for old in out_dir.iterdir():
+        # an earlier, longer run must leave no frame: its files are set aside,
+        # and come back if this run fails
+        aside = seq_dir / f".{cfg.output_key}.earlier"
+        shutil.rmtree(aside, ignore_errors=True)
+        for old in list(out_dir.iterdir()):
             if old.is_file() and (
                 old.suffix == ".npy" or old.name in ("timestamps.txt", "metadata.yaml")
             ):
-                old.unlink()  # an earlier, longer run must leave no frame
+                aside.mkdir(exist_ok=True)
+                old.rename(aside / old.name)
 
         preprocessor = cfg.cls()
         timestamps_from = getattr(cfg.cls, "timestamps_from", None)
@@ -103,7 +109,13 @@ def run_preprocessors(
                 )
         except BaseException:
             shutil.rmtree(out_dir, ignore_errors=True)  # no half-written channel
+            if existed:
+                out_dir.mkdir(exist_ok=True)
+                for old in aside.glob("*") if aside.is_dir() else ():
+                    old.rename(out_dir / old.name)
+            shutil.rmtree(aside, ignore_errors=True)
             raise
+        shutil.rmtree(aside, ignore_errors=True)
 
         register_channel(
             seq_dir,
