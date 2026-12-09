@@ -233,10 +233,12 @@ def _image(msg) -> np.ndarray:
 
 def _compressed_image(msg) -> np.ndarray:
     """A CompressedImage decoded with Pillow. image_transport's
-    ``compressedDepth`` puts a 12-byte header before the PNG: it is skipped (a
-    16-bit PNG then gives the raw depth; a 32FC1 depth was quantised by the
-    publisher and is returned as stored)."""
+    ``compressedDepth`` puts a 12-byte header before the PNG, skipped here. A
+    16-bit depth PNG gives the raw depth. A ``32FC1`` depth was quantised by
+    the publisher as an inverse depth; its header carries the two parameters
+    to undo it, so the array returned is float32 metres (NaN where invalid)."""
     import io
+    import struct
 
     try:
         from PIL import Image as PILImage
@@ -246,10 +248,21 @@ def _compressed_image(msg) -> np.ndarray:
         ) from exc
     data = bytes(msg.data)
     fmt = (getattr(msg, "format", "") or "").lower()
+    inverse_depth = None
     if "compresseddepth" in fmt:
+        if fmt.startswith("32fc1") and len(data) >= 12:
+            _, quant_a, quant_b = struct.unpack("<iff", data[:12])
+            inverse_depth = (quant_a, quant_b)
         data = data[12:]
     try:
-        return np.array(PILImage.open(io.BytesIO(data)))
+        img = np.array(PILImage.open(io.BytesIO(data)))
+        if inverse_depth is not None:
+            quant_a, quant_b = inverse_depth
+            inv = img.astype(np.float32)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                depth = quant_a / (inv - quant_b)
+            return np.where(img == 0, np.nan, depth).astype(np.float32)
+        return img
     except Exception as exc:
         raise ValueError(
             f"CompressedImage (format '{getattr(msg, 'format', '')}') could not "

@@ -113,3 +113,29 @@ def test_a_topic_without_readable_frames_drops_its_old_channel(tmp_path, monkeyp
     assert not (seq / "lidar").exists()
     assert "lidar" not in read_config(seq)["channels"]
     assert "imu" in read_config(seq)["channels"]
+
+
+def test_compressed_depth_32fc1_is_returned_in_metres():
+    """Review 2026-12-09 (ROS-10): a 32FC1 compressedDepth stores a quantised
+    inverse depth; its header parameters turn it back into metres."""
+    import io
+    import struct
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from apairo_ros.converters import convert_message
+
+    depth = np.array([[0.5, 1.0, 2.0], [4.0, 8.0, np.nan]], dtype=np.float32)
+    quant_a = 100.0 * 101.0
+    quant_b = 1.0 - quant_a / 10.0
+    inv = np.zeros(depth.shape, np.uint16)
+    ok = np.isfinite(depth)
+    inv[ok] = (quant_a / depth[ok] + quant_b).astype(np.uint16)
+    buf = io.BytesIO()
+    Image.fromarray(inv).save(buf, format="PNG")
+    data = struct.pack("<iff", 0, quant_a, quant_b) + buf.getvalue()
+    msg = SimpleNamespace(format="32FC1; compressedDepth", data=data)
+    out = convert_message(msg, "sensor_msgs/msg/CompressedImage")
+    assert out.dtype == np.float32
+    np.testing.assert_allclose(out, depth, rtol=0.03)
