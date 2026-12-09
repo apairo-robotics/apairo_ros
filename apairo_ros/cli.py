@@ -27,6 +27,7 @@ from rich.text import Text
 from apairo_ros.bag import (
     BagInfo,
     read_bag_info,
+    sequence_name,
     find_bags,
     topic_to_dir,
     compute_topic_coverage,
@@ -34,8 +35,12 @@ from apairo_ros.bag import (
     topics_in_bag,
 )
 from apairo_ros.export_mnt import MntExportConfig
-from apairo_ros.preprocess import PreprocessConfig, discover_preprocessors
-from apairo_ros.runner import resolve_workers, run_extraction
+from apairo_ros.preprocess import (
+    PreprocessConfig,
+    check_output_key,
+    discover_preprocessors,
+)
+from apairo_ros.runner import check_mnt_roles, resolve_workers, run_extraction
 from apairo_ros.resources import (
     SystemResources,
     estimate_output_mb,
@@ -151,7 +156,7 @@ def _summary_panel(
     bags: list[BagInfo],
     topics: list[str],
     preprocess_configs: list[PreprocessConfig],
-    output_dir: Path,
+    output_dir: Optional[Path],
     mnt_config: Optional[MntExportConfig],
 ) -> Panel:
     t = Table(box=None, show_header=False, padding=(0, 2))
@@ -167,7 +172,8 @@ def _summary_panel(
     if len(topics) > 4:
         ch_str += f" … +{len(topics) - 4}"
     t.add_row("Topics",  f"{len(topics)}  [{ch_str}]")
-    t.add_row("Output",  str(output_dir))
+    if output_dir is not None:
+        t.add_row("Output",  str(output_dir))
 
     if preprocess_configs:
         pp = " | ".join(
@@ -275,6 +281,11 @@ def _resources_panel(
 # ── Preprocessor configuration wizard ─────────────────────────────────────────
 
 
+def _default_choice(previous: Optional[str], choices: list[str]) -> str:
+    """The earlier choice if it is still offered, else "(none)"."""
+    return previous if previous in choices else choices[0]
+
+
 def _configure_preprocessor(
     cls: type,
     cls_key: str,
@@ -294,6 +305,11 @@ def _configure_preprocessor(
     if out_key is None:
         return None
     out_key = out_key.strip() or default_out
+    try:
+        check_output_key(out_key, extracted_channels)
+    except ValueError as exc:
+        console.print(f"  [red]{exc}[/red]\n")
+        return None
 
     key_map: dict[str, str] = {}
     for preproc_input in default_inputs:
@@ -395,7 +411,8 @@ def _run_extraction(
 # ── Interactive TUI (state machine) ───────────────────────────────────────────
 
 
-def interactive() -> None:
+def interactive() -> int:
+    """Run the TUI; return the number of bags whose extraction failed."""
     _print_header()
 
     # Persistent state
@@ -425,7 +442,7 @@ def interactive() -> None:
             ).ask()
             if raw is None:
                 console.print("[dim]Cancelled.[/dim]")
-                return
+                return 0
             candidate = Path(os.path.expanduser(raw))
             if not candidate.is_dir():
                 console.print(f"[red]Not a directory:[/red] {candidate}\n")
@@ -653,6 +670,7 @@ def interactive() -> None:
                 state = "OUTPUT_DIR"
             elif action == "mnt":
                 mnt_only = True
+                output_dir = None  # MNT only writes no apairo dataset
                 state = "MNT_CONFIG"
             else:  # both
                 mnt_only = False
@@ -672,7 +690,7 @@ def interactive() -> None:
             pts_ch = questionary.select(
                 "  [points] PointCloud2 channel:",
                 choices=choices_with_none,
-                default=prev.points_channel or none_choice,
+                default=_default_choice(prev.points_channel, choices_with_none),
                 style=TUI_STYLE,
             ).ask()
             if pts_ch is None:
@@ -682,7 +700,7 @@ def interactive() -> None:
             img_ch = questionary.select(
                 "  [image] Camera / image channel:",
                 choices=choices_with_none,
-                default=prev.image_channel or none_choice,
+                default=_default_choice(prev.image_channel, choices_with_none),
                 style=TUI_STYLE,
             ).ask()
             if img_ch is None:
@@ -692,7 +710,7 @@ def interactive() -> None:
             odom_ch = questionary.select(
                 "  [odometry] Odometry / PoseStamped channel  (position + yaw):",
                 choices=choices_with_none,
-                default=prev.odometry_channel or none_choice,
+                default=_default_choice(prev.odometry_channel, choices_with_none),
                 style=TUI_STYLE,
             ).ask()
             if odom_ch is None:
@@ -828,7 +846,7 @@ def interactive() -> None:
 
             if action is None or action == "cancel":
                 console.print("[dim]Cancelled.[/dim]")
-                return
+                return 0
             elif action == "workers":
                 state = "WORKERS"
             elif action == "output":
@@ -861,9 +879,13 @@ def interactive() -> None:
                     if not proceed:
                         continue  # stay on CONFIRM
                 console.print()
-                _run_extraction(selected_bags, selected_topics, preprocess_configs,
-                                output_dir, mnt_config, workers=workers)
-                return
+                try:
+                    return _run_extraction(
+                        selected_bags, selected_topics, preprocess_configs,
+                        output_dir, mnt_config, workers=workers,
+                    )
+                except ValueError as exc:  # refused before any work: change and retry
+                    console.print(f"[red]{exc}[/red]")
 
 
 # ── Headless CLI ──────────────────────────────────────────────────────────────
@@ -873,8 +895,15 @@ def _load_bags(input_dir: Path, names: Optional[list[str]]) -> list[BagInfo]:
     """Discover and read bags under ``input_dir``, optionally filtered by name."""
     paths = find_bags(input_dir)
     if names:
+        known = {n for p in paths for n in (p.name, sequence_name(p))}
+        unknown = [n for n in names if n not in known]
+        if unknown:
+            _fail(
+                f"--bags names no bag in {input_dir}: {', '.join(unknown)}. "
+                f"Use --list to see the bags."
+            )
         wanted = set(names)
-        paths = [p for p in paths if p.name in wanted or p.stem in wanted]
+        paths = [p for p in paths if p.name in wanted or sequence_name(p) in wanted]
     bags: list[BagInfo] = []
     for p in paths:
         try:
@@ -915,8 +944,17 @@ def _parse_preprocess_spec(
             _fail(f"Bad mapping '{pair}' in --preprocess '{spec}' (expected key=value)")
         if key == "output":
             output_key = val
+        elif key not in getattr(cls, "input_keys", []):
+            _fail(
+                f"Preprocessor '{name}' has no input '{key}' "
+                f"(inputs: {', '.join(getattr(cls, 'input_keys', [])) or 'none'})."
+            )
         else:
             key_map[key] = val
+    try:
+        check_output_key(output_key, channels)
+    except ValueError as exc:
+        _fail(f"--preprocess '{spec}': {exc}")
 
     for k, ch in key_map.items():
         if channels and ch not in channels:
@@ -941,7 +979,15 @@ def _build_preprocess_configs(
     found = discover_preprocessors(pp_dir)
     if not found:
         _fail(f"No preprocessor classes found in {pp_dir}")
-    return [_parse_preprocess_spec(spec, found, channels) for spec in args.preprocess]
+    configs = [_parse_preprocess_spec(spec, found, channels) for spec in args.preprocess]
+    seen: list[str] = []
+    for cfg in configs:
+        try:
+            check_output_key(cfg.output_key, [], seen)
+        except ValueError as exc:
+            _fail(str(exc))
+        seen.append(cfg.output_key)
+    return configs
 
 
 def _run_headless(args: argparse.Namespace) -> int:
@@ -990,6 +1036,15 @@ def _run_headless(args: argparse.Namespace) -> int:
 
     channels = [topic_to_dir(t) for t in args.topics]
     preprocess_configs = _build_preprocess_configs(args, channels)
+    try:
+        check_mnt_roles(mnt_config, args.topics, preprocess_configs, mnt_only)
+    except ValueError as exc:
+        _fail(str(exc))
+    if mnt_config is not None and not args.mnt_output:
+        console.print(
+            f"[yellow]No --mnt-output: the MNT mission goes to "
+            f"{mnt_config.output_dir}.[/yellow]"
+        )
 
     # Soft disk-space warning against the estimated output for the chosen topics.
     res = read_resources(output_dir if output_dir is not None else
@@ -1051,14 +1106,31 @@ def _version() -> str:
 
 
 def main(argv: Optional[list[str]] = None, prog: str = "apairo-extractor") -> None:
-    args = _build_parser(prog).parse_args(argv)
+    parser = _build_parser(prog)
+    args = parser.parse_args(argv)
+    if args.input is None:
+        given = [
+            flag for flag, value in (
+                ("--output", args.output), ("--topics", args.topics),
+                ("--workers", args.workers), ("--bags", args.bags),
+                ("--list", args.list), ("--preprocess-dir", args.preprocess_dir),
+                ("--preprocess", args.preprocess), ("--mnt-output", args.mnt_output),
+                ("--points", args.points), ("--image", args.image),
+                ("--odom", args.odom),
+            ) if value
+        ]
+        if given:
+            parser.error(
+                f"--input is required with {', '.join(given)} "
+                f"(without --input the interactive TUI starts)."
+            )
     try:
         if args.input is not None:
             sys.exit(_run_headless(args))
-        interactive()
+        sys.exit(1 if interactive() else 0)
     except KeyboardInterrupt:
         console.print("\n[dim]Interrupted.[/dim]")
-        sys.exit(0)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.1.2] - Unreleased
+
+Found by the review of 2026-12-09, each with a test built from its
+reproduction.
+
+### Fixed
+
+- `extract_bag` no longer reads a whole bag, nor strips the timestamps of an
+  already extracted channel, when none of the requested topics is in it: it
+  returns the topics as skipped before opening the bag or touching the
+  sequence.
+- `--preprocess` refuses (exit code 2) an output named like an extracted
+  channel or like another preprocessor's output, and a mapping key that is not
+  an input of the preprocessor; `run_preprocessors` raises `ValueError` for
+  the same outputs and the TUI refuses them too.
+- A failed or interrupted extraction restores the sequence: the files of an
+  earlier extraction and its `channels.yaml`, calibration and metadata come
+  back, and nothing stays declared without its folder, so the dataset keeps
+  loading.
+- Extracting a bag into a sequence whose `metadata.yaml` names another bag is
+  refused with a `ValueError` proposing another output directory, instead of
+  mixing the channels of two recordings.
+- `32FC1; compressedDepth` CompressedImage messages are decoded to float32
+  metres (NaN where invalid) with the parameters of their header, instead of
+  storing the quantised inverse depth.
+- The same-clock check of multi-input preprocessors uses an absolute tolerance
+  (1 microsecond): channels shifted by 0.1 s or hours at epoch times are
+  refused instead of paired by position.
+- Re-extracting no longer serves stale data: a requested topic that is absent
+  from the bag or has no readable frame has its earlier channel removed and
+  undeclared, and a preprocessor's output directory is emptied before it is
+  rewritten (and removed if the run fails).
+- TUI: 'MNT only' chosen late no longer writes the apairo dataset, deselecting
+  a topic mapped to an MNT role no longer crashes the next MNT screen, a
+  refused run (e.g. two bags of one name) returns to the confirmation screen,
+  and the exit code is 1 when a bag failed.
+- Parallel extraction: a worker killed (out of memory) fails its bag with the
+  error reported, instead of raising `BrokenProcessPool` out of
+  `run_extraction`; the dataset manifest is still written for the sequences
+  that finished.
+- Ctrl+C during an extraction ends with exit code 130 instead of 0; a half-
+  written preprocessor output is removed.
+- Headless: `--bags` matches bag and sequence names only (`run_1` no longer
+  selects `run_1.0` and `run_1.1`) and an unknown name is a usage error;
+  extraction options without `--input` are a usage error; MNT roles naming no
+  channel of the run exit with code 2.
+- A MNT role (`--points`, `--image`, `--odom`) naming no channel of the run (a
+  topic name instead of a channel name, or a topic not selected with `-t`) is
+  refused before any work, with the list of channels, instead of an empty
+  mission, "Done!" and exit code 0.
+- `extract_bag_to_mnt` and `export_to_mnt` refuse a mission directory that is
+  a ROS 2 bag instead of overwriting its `metadata.yaml`.
+- Direct MNT export counts, warns about and records in `metadata.yaml` the
+  messages it cannot read (also a truncated cloud, which no longer fails the
+  whole bag), as the extraction does; `extract_bag_to_mnt` returns the skipped
+  topics.
+- `LiveSource` hands the chain a copy of each kept message, so a step that
+  edits its array in place is applied once per message, as on the recorded
+  chain.
+- MNT export writes points, images and trajectory on one reference clock
+  (points, else images, else trajectory), matching the other roles to the
+  nearest message within `sync_tolerance`; `timestamps.zarr` is that clock.
+- MNT export no longer crashes on mono images (mono8) and refuses 16-bit or
+  float images, before writing anything, instead of clipping them to 255.
+- MNT export keeps float64 positions and the clouds' own dtype (UTM metres and
+  epoch per-point times are no longer rounded to float32).
+- `ChainNode` counts and skips a message it cannot convert (`dropped`, with a
+  warning) instead of raising inside the subscription callback.
+- `LiveSource` restarts its buffers, with a warning, when the clock goes back
+  by more than `jump_back` seconds (a looped bag, a simulator reset) instead
+  of staying mute; `resets` counts them.
+- MNT export refuses an odometry role that is not a pose (an Imu or Twist
+  channel gave a wrong trajectory without error).
+- `LiveSource` bounds the buffers of the non-reference channels by
+  `max_buffer` when the reference is silent; `ChainNode` accepts `max_buffer`.
+- `/tf` edge channels declare `stamp: header` in their `metadata.yaml`: an
+  edge keeps the transform's own `header.stamp`, while the other channels are
+  stamped at reception (README, Transforms).
+- `LiveSource` and `ChainNode` give the frames of `Chain.on(source)`, which
+  now reads only the channels the chain needs (apairo 0.11.1). A channel the
+  outputs do not read no longer changes which frames come out live.
+
 ## [0.1.1] - 2026-11-10
 
 A code review of 0.1.0 found messages converted to the wrong values without an

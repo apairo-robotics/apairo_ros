@@ -127,7 +127,7 @@ def write_tiny_bag(path, fmt):
     return path
 
 
-def _tf_message(ts, fmt, stamp_ns, edges=None):
+def _tf_message(ts, fmt, stamp_ns, edges=None, header_ns=None):
     """A TFMessage carrying *edges* (default ``TF_EDGES``) at *stamp_ns*."""
     edges = TF_EDGES if edges is None else edges
     TFMessage = ts.types["tf2_msgs/msg/TFMessage"]
@@ -137,7 +137,8 @@ def _tf_message(ts, fmt, stamp_ns, edges=None):
     Quat = ts.types["geometry_msgs/msg/Quaternion"]
     Header = ts.types["std_msgs/msg/Header"]
     Time = ts.types["builtin_interfaces/msg/Time"]
-    stamp = Time(sec=stamp_ns // 1_000_000_000, nanosec=stamp_ns % 1_000_000_000)
+    header_ns = stamp_ns if header_ns is None else header_ns
+    stamp = Time(sec=header_ns // 1_000_000_000, nanosec=header_ns % 1_000_000_000)
 
     stamped = []
     for parent, child, (tx, ty, tz) in edges:
@@ -156,7 +157,7 @@ def _tf_message(ts, fmt, stamp_ns, edges=None):
     return TFMessage(transforms=stamped)
 
 
-def write_tf_bag(path, fmt, *, static=False):
+def write_tf_bag(path, fmt, *, static=False, header_lag_ns=0):
     """Write a bag with a single TF topic (``/tf`` or ``/tf_static``)."""
     store, serialize_name = _FORMATS[fmt]
     ts = get_typestore(store)
@@ -176,7 +177,8 @@ def write_tf_bag(path, fmt, *, static=False):
         conn = writer.add_connection(topic, msgtype, typestore=ts)
         for i in range(count):
             stamp_ns = 1_000_000_000 + i * 100_000_000
-            writer.write(conn, stamp_ns, serialize(_tf_message(ts, fmt, stamp_ns), msgtype))
+            writer.write(conn, stamp_ns, serialize(
+                _tf_message(ts, fmt, stamp_ns, header_ns=stamp_ns - header_lag_ns), msgtype))
     return path
 
 

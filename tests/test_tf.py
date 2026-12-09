@@ -102,3 +102,22 @@ def test_tf_output_loads_with_rawdataset(tmp_path, fmt):
     seq_dir, _ = _extract_tf(tmp_path, fmt)
     ds = apairo.RawDataset(seq_dir)
     assert {"tf__odom__base_link", "tf__base_link__lidar"} <= set(ds.available)
+
+
+def test_tf_edges_keep_header_stamp_and_declare_it(tmp_path, fmt):
+    """A /tf edge is stamped with header.stamp, not the receive time, and says so."""
+    import yaml
+
+    lag_ns = 36_000_000  # the message is received 36 ms after its header stamp
+    name = "tflag" + (".bag" if fmt == "ros1" else "")
+    bag = write_tf_bag(tmp_path / name, fmt, header_lag_ns=lag_ns)
+    seq_dir, _ = extract_bag(read_bag_info(bag), [TF_TOPIC], tmp_path / "out")
+
+    edge_dir = seq_dir / "tf__odom__base_link"
+    ts = np.loadtxt(edge_dir / "timestamps.txt")
+    receive = 1.0 + 0.1 * np.arange(TF_COUNT)
+    np.testing.assert_allclose(ts, receive - lag_ns * 1e-9)
+    assert not np.allclose(ts, receive)
+
+    meta = yaml.safe_load((edge_dir / "metadata.yaml").read_text())
+    assert meta["stamp"] == "header"
