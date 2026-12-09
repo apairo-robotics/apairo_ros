@@ -13,6 +13,7 @@ subscriptions, and a test can push messages directly.
 from __future__ import annotations
 
 import warnings
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -22,6 +23,26 @@ if TYPE_CHECKING:
     from apairo import Sample
 
 __all__ = ["LiveSource"]
+
+
+class _Fresh:
+    """The kept messages of one channel, each handed out as a fresh copy.
+
+    The chain runs again on the messages kept, at every reference message; a
+    step that edits its array in place would otherwise be applied to the same
+    message once per run, where the recorded chain applies it once. Copies are
+    made when read, so a message the chain does not touch costs nothing.
+    """
+
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, i: int) -> Any:
+        v = self._items[i]
+        return v.copy() if isinstance(v, np.ndarray) else v
 
 
 class LiveSource:
@@ -41,6 +62,19 @@ class LiveSource:
             than this many reference messages; the oldest are then dropped,
             with a warning, and a window reaching that far differs from the
             recorded one.
+        sync_channels: Channels the chain was trained on and does not read
+            (its outputs do not need them), but whose messages still decide
+            which frames the recorded chain gives: ``synchronize`` drops a
+            reference message that a channel has no match for within its
+            tolerance, or that precedes the channel's first message. Name them
+            to get the recorded chain's frames and windows; leave them out and
+            the frames are those of a chain that never saw these channels.
+            They need messages pushed like the others.
+        jump_back: Seconds. A message older than the last one on its channel
+            by more than this is taken for the clock going back (a bag played
+            in a loop, a simulator reset), not for a late message: the buffers
+            are emptied, with a warning, and counted in :attr:`resets`.
+            ``None`` never resets.
 
     Raises:
         ValueError: If the chain needs future events (it is not causal), or
@@ -57,7 +91,13 @@ class LiveSource:
     """
 
     def __init__(
-        self, chain: Any, *, history: int | None = None, max_buffer: int = 1024
+        self,
+        chain: Any,
+        *,
+        history: int | None = None,
+        max_buffer: int = 1024,
+        sync_channels: Iterable[str] = (),
+        jump_back: float | None = 1.0,
     ) -> None:
         chain = getattr(chain, "chain", chain)  # an InferenceView carries its chain
         if not chain.causal:
@@ -74,7 +114,11 @@ class LiveSource:
             raise ValueError("The chain does not say which channels it reads.")
         self._chain = chain
         self.reference: str | None = chain.reference
-        self.channels: list[str] = sorted(set(channels) | {self.reference} - {None})
+        wanted = set(channels) | set(sync_channels)
+        if self.reference is not None:
+            wanted.add(self.reference)
+        self.channels: list[str] = sorted(wanted)
+        self.jump_back = jump_back
         self.history = history if history is not None else chain.lookback + 2
         if self.history < chain.lookback + 1:
             raise ValueError(
@@ -82,7 +126,8 @@ class LiveSource:
                 f"which reach {chain.lookback} frame(s) back."
             )
         self.max_buffer = max(int(max_buffer), self.history)
-        self.overflowed = 0  # reference messages dropped by max_buffer
+        self.overflowed = 0  # messages dropped by max_buffer
+        self.resets = 0  # times the clock went back and the buffers were emptied
         self._t: dict[str, list[float]] = {c: [] for c in self.channels}
         self._v: dict[str, list[Any]] = {c: [] for c in self.channels}
         self.late = 0  # messages older than the last one on their channel
@@ -102,31 +147,41 @@ class LiveSource:
         that ``boundary="drop"`` discards).
 
         A message older than the last one on its channel is dropped and
-        counted in :attr:`late`. Messages on channels the chain does not
-        read are ignored.
+        counted in :attr:`late`, unless it is older by more than ``jump_back``
+        seconds: the clock went back, the buffers restart (:attr:`resets`).
+        Messages on channels the chain does not read are ignored.
         """
         if channel not in self._t:
             return None
         times = self._t[channel]
         if times and t < times[-1]:
-            self.late += 1
-            if self.late == 1:
-                warnings.warn(
-                    f"LiveSource dropped a message on {channel!r} older than the "
-                    f"previous one ({t} < {times[-1]}); see .late for the count.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            return None
+            if self.jump_back is not None and times[-1] - t > self.jump_back:
+                self._restart(channel, t, times[-1])
+            else:
+                self.late += 1
+                if self.late & (self.late - 1) == 0:  # 1, 2, 4, 8, ...
+                    warnings.warn(
+                        f"LiveSource dropped {self.late} message(s) older than "
+                        f"the previous one on their channel (the last: "
+                        f"{channel!r}, {t} < {times[-1]}); see .late for the "
+                        f"count.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                return None
         times.append(float(t))
         self._v[channel].append(value)
         if self.reference is not None and channel != self.reference:
+            self._bound(channel)
             return None
         self._trim(self._spare)
         if any(not self._t[c] for c in self.channels):
             return None
         source = StreamDataset(
-            {c: (np.asarray(self._t[c]), list(self._v[c])) for c in self.channels}
+            {
+                c: (np.asarray(self._t[c]), _Fresh(list(self._v[c])))
+                for c in self.channels
+            }
         )
         frames = self._chain.on(source)
         # Each oldest reference message gives at most one frame: this many
@@ -138,6 +193,39 @@ class LiveSource:
         if frame.timestamp is not None and frame.timestamp != float(t):
             return None  # the chain gives no frame at this instant
         return frame
+
+    def _restart(self, channel: str, t: float, last: float) -> None:
+        """The clock went back: what is kept belongs to a time that will not
+        come again."""
+        self.resets += 1
+        warnings.warn(
+            f"LiveSource: the clock went back on {channel!r} ({t} after "
+            f"{last}): the buffered messages are dropped and the chain starts "
+            f"again. Frames resume once every channel has spoken.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        for c in self.channels:
+            self._t[c].clear()
+            self._v[c].clear()
+        self._spare = 0
+
+    def _bound(self, channel: str) -> None:
+        """Keep at most ``max_buffer`` messages of a channel that is not the
+        reference: they are trimmed only when a reference message arrives."""
+        over = len(self._t[channel]) - self.max_buffer
+        if over <= 0:
+            return
+        del self._t[channel][:over], self._v[channel][:over]
+        if not self.overflowed:
+            warnings.warn(
+                f"LiveSource holds more than max_buffer={self.max_buffer} "
+                f"messages of {channel!r} while the reference "
+                f"{self.reference!r} is silent: the oldest are dropped.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+        self.overflowed += over
 
     def _trim(self, spare: int) -> None:
         """Drop the *spare* oldest reference messages -- those the chain's
