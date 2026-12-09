@@ -62,7 +62,10 @@ class LiveSource:
             than this many reference messages; the oldest are then dropped,
             with a warning, and a window reaching that far differs from the
             recorded one.
-        sync_channels: Channels the chain was trained on and does not read
+        sync_channels: An explicit option, empty by default. By default the
+            source reads the channels the chain reads, which gives the frames
+            of ``Chain.on(source)`` (restricted to the required channels).
+            Name here the channels the chain was trained on and does not read
             (its outputs do not need them), but whose messages still decide
             which frames the recorded chain gives: ``synchronize`` drops a
             reference message that a channel has no match for within its

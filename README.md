@@ -211,7 +211,11 @@ The same command has four names, all installed by the package:
 - **`/tf`** (time-varying) is demultiplexed into one pose channel per edge,
   named `<source>__<parent>__<child>` (e.g. `tf__odom__base_link`), stored as
   `[tx,ty,tz, qx,qy,qz,qw]`. Edges from different sources are kept as distinct
-  channels — nothing is merged or dropped.
+  channels — nothing is merged or dropped. An edge is stamped with the
+  transform's own `header.stamp`, not with the bag's receive time as the other
+  channels are; each edge channel declares it with `stamp: header` in its
+  `metadata.yaml`. When a transform is received late, its stamp therefore
+  differs from the receive time of the same message.
 - **`/tf_static`** (time-independent) goes to `calibration` — one 4x4 entry per
   edge in `.apairo/calibration.yaml`, not a channel — so a tree of fixed mounts
   stays one small file. Read it via `ds.calibration`.

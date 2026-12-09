@@ -368,6 +368,9 @@ def _accumulate_tf(msg, topic: str, edges: dict, static: dict, produced: set) ->
         if is_static:
             static[(parent, child)] = pose
         else:
+            # An edge keeps its own header.stamp (declared as ``stamp: header``
+            # in the channel's metadata.yaml), unlike the other channels,
+            # which carry the bag's receive time.
             stamp = ts.header.stamp
             t = stamp.sec + stamp.nanosec * 1e-9
             edges.setdefault((topic, parent, child), []).append((t, pose))
@@ -388,7 +391,8 @@ def _write_one_edge(
     np.save(channel_dir / f"{dir_name}.npy", stacked)
     np.savetxt(channel_dir / "timestamps.txt", timestamps)
     _write_channel_metadata(channel_dir, f"{topic}:{parent}->{child}",
-                            "tf2_msgs/msg/TFMessage", len(samples))
+                            "tf2_msgs/msg/TFMessage", len(samples),
+                            stamp="header")
     register_raw_channel(seq_dir, dir_name, "npy", transform={
         "parent": parent, "child": child, "source": topic, "format": "t_xyz_q_xyzw",
     })
@@ -441,9 +445,12 @@ def _write_channel_metadata(
     msgtype: str,
     count: int,
     pc2_fields: list[str] | None = None,
+    stamp: str | None = None,
 ) -> None:
     import yaml
     meta: dict = {"topic": topic, "msgtype": msgtype, "count": count}
+    if stamp:
+        meta["stamp"] = stamp
     if pc2_fields:
         meta["fields"] = pc2_fields
     with open(channel_dir / "metadata.yaml", "w") as f:

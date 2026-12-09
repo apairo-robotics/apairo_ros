@@ -80,8 +80,10 @@ class ChainNode:
         stamp: ``"receive"`` (default) or ``"header"``.
         qos: QoS profile or history depth passed to ``create_subscription``.
         history, max_buffer, sync_channels, jump_back: As for
-            :class:`~apairo_ros.live.source.LiveSource`; a channel of
-            ``sync_channels`` needs a topic too.
+            :class:`~apairo_ros.live.source.LiveSource`. By default the node
+            gives the same frames as ``Chain.on(source)``, which reads only
+            the required channels; ``sync_channels`` is an explicit option;
+            a channel of ``sync_channels`` needs a topic too.
 
     Attributes:
         dropped: ``{topic: [count, first reason]}`` for the messages that
