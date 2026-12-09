@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 import warnings
 from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
 
-from apairo.core.config import register_raw_channel, register_static_transform
+from apairo.core.config import (
+    CALIBRATION_FILE,
+    CHANNELS_FILE,
+    CONFIG_DIR,
+    register_raw_channel,
+    register_static_transform,
+    remove_channel,
+)
 
 from apairo_ros.bag import (
     BagInfo,
@@ -78,38 +86,80 @@ def extract_bag(
     _refuse_other_bag(seq_dir, bag_real)
     created = not seq_dir.exists()
     seq_dir.mkdir(parents=True, exist_ok=True)
-    # Channel directories this run writes: emptied of an earlier extraction's
-    # files first, and removed if the run fails.
+    # Channel directories this run writes. What an earlier extraction left in
+    # them is set aside first and put back if the run fails, together with the
+    # sequence's declarations: a failed or interrupted run changes nothing.
     started: list[Path] = []
+    stashed: list[tuple[Path, Path]] = []  # (channel_dir, where its old files went)
     dropped: dict[str, list] = {}  # topic -> [count, first reason]
+    declarations = [seq_dir / "metadata.yaml"] + [
+        seq_dir / CONFIG_DIR / name for name in (CHANNELS_FILE, CALIBRATION_FILE)
+    ]
+    snapshot = {p: p.read_bytes() if p.is_file() else None for p in declarations}
+    backup = Path(tempfile.mkdtemp(prefix=".extract-backup-", dir=seq_dir))
 
-    def start_channel(channel_dir: Path) -> None:
-        if channel_dir in started:
-            return
-        channel_dir.mkdir(exist_ok=True)
+    def stash(channel_dir: Path) -> None:
+        kept = backup / str(len(stashed))
+        kept.mkdir()
         for old in channel_dir.iterdir():
             if old.is_file() and (
                 old.suffix == ".npy" or old.name in ("timestamps.txt", "metadata.yaml")
             ):
-                old.unlink()
+                shutil.move(str(old), kept / old.name)
+        stashed.append((channel_dir, kept))
+
+    def start_channel(channel_dir: Path) -> None:
+        if channel_dir in started:
+            return
+        if channel_dir.is_dir():
+            stash(channel_dir)
+        channel_dir.mkdir(exist_ok=True)
         started.append(channel_dir)
+
+    def retire(channel_dir: Path) -> None:
+        """A requested topic that gave nothing: its earlier channel is stale."""
+        if channel_dir.is_dir() and channel_dir not in started:
+            stash(channel_dir)
+        try:
+            remove_channel(seq_dir, channel_dir.name)
+        except (KeyError, FileNotFoundError):
+            pass  # was never declared
 
     def drop(topic: str, exc: Exception) -> None:
         entry = dropped.setdefault(topic, [0, f"{type(exc).__name__}: {exc}"])
         entry[0] += 1
 
     try:
-        return _extract(
+        result = _extract(
             bag_info, seq_dir, available, missing, progress_cb, start_channel, drop,
-            dropped,
+            dropped, retire,
         )
     except BaseException:
         # Nothing half-written stays: a later `init` would register it.
         for channel_dir in started:
             shutil.rmtree(channel_dir, ignore_errors=True)
+        for channel_dir, kept in reversed(stashed):
+            channel_dir.mkdir(exist_ok=True)
+            for old in kept.iterdir():
+                shutil.move(str(old), channel_dir / old.name)
+        for path, content in snapshot.items():
+            if content is not None:
+                path.write_bytes(content)
+            elif path.is_file():
+                path.unlink()
+        try:
+            (seq_dir / CONFIG_DIR).rmdir()
+        except OSError:
+            pass
+        shutil.rmtree(backup, ignore_errors=True)
         if created and seq_dir.is_dir() and not any(seq_dir.iterdir()):
             seq_dir.rmdir()
         raise
+    shutil.rmtree(backup, ignore_errors=True)
+    for channel_dir, kept in stashed:  # a stale channel left empty goes too
+        if channel_dir.is_dir() and not any(channel_dir.iterdir()):
+            channel_dir.rmdir()
+    return result
 
 
 def _refuse_other_bag(seq_dir: Path, bag_real: Path) -> None:
@@ -142,6 +192,7 @@ def _extract(
     start_channel,
     drop,
     dropped: dict,
+    retire,
 ) -> tuple[Path, list[str]]:
     from rosbags.highlevel import AnyReader
 
@@ -266,7 +317,10 @@ def _extract(
 
         else:
             skipped.append(topic)
+            retire(channel_dir)  # an earlier run's frames are not this bag's
 
+    for topic in missing:
+        retire(seq_dir / topic_to_dir(topic))
     _write_tf_edges(seq_dir, tf_edges, start_channel)
     _write_tf_calibration(seq_dir, tf_static)
     skipped.extend(sorted(tf_topics - tf_produced))
