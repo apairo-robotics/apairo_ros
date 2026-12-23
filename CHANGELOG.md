@@ -109,6 +109,9 @@ No data lost:
 - A requested topic that is absent from the bag, or gives nothing, removes a
   channel only if that channel is an earlier extraction of this very topic; it
   deleted any channel of the same name.
+- A topic with the name of a channel or folder that no extraction wrote (a
+  preprocessor's output, hand-made labels) is refused, with what to do; its
+  data were replaced.
 - A preprocessor that cannot be built (missing weights) keeps its earlier
   output.
 - Extracting `data/run.bag` into `data/` is refused when `data/run` is a ROS 2
@@ -148,7 +151,8 @@ Errors:
 - A `SequencePreprocessor` that does not give one row per timestamp is refused.
 - A `/tf` without a readable message is no longer called an unsupported type.
 
-Requires apairo 0.10 (`inference()`, `load_chain()`).
+Requires apairo 0.11.1: `Chain.on` reads only the channels the chain needs, and
+the image writer takes the mono images of an MNT export.
 
 ### From running on public datasets (2026-12-09)
 

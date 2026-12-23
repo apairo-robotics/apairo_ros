@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -65,7 +66,8 @@ def extract_bag(
             bag extracted into its own parent directory) or another ROS 2 bag,
             the sequence already holds the extraction of another bag (or a
             ``metadata.yaml`` no extraction wrote), two selected topics map to
-            the same channel name, or another process is writing the sequence.
+            the same channel name, a topic has the name of a channel or folder
+            that no extraction wrote, or another process is writing the sequence.
     """
     seq_dir = output_dir / sequence_name(bag_info.path)
     bag_real = bag_info.path.resolve()
@@ -95,6 +97,10 @@ def extract_bag(
         return seq_dir, list(missing)
     with swapping(seq_dir, channels=True) as swap:
         _refuse_other_bag(seq_dir, bag_info)
+        msgtypes = {t.name: t.msgtype for t in bag_info.topics}
+        _refuse_foreign_channels(
+            seq_dir, [topic_to_dir(t) for t in available if is_supported_msgtype(msgtypes[t])]
+        )
         return _extract(bag_info, seq_dir, swap, available, missing, progress_cb)
 
 
@@ -149,19 +155,61 @@ def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
         )
 
 
+def _declared(seq_dir: Path) -> dict:
+    return read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
+
+
+def _read_metadata(directory: Path) -> dict:
+    """The ``metadata.yaml`` of a channel or sequence, empty if it has none."""
+    import yaml
+
+    try:
+        meta = yaml.safe_load((directory / "metadata.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
 def _is_channel_of(seq_dir: Path, name: str, topic: str) -> bool:
     """Whether the channel *name* is an earlier extraction of *topic* itself,
     not a channel of another origin that happens to have its name."""
-    import yaml
+    return (
+        _declared(seq_dir).get(name, {}).get("kind") == "raw"
+        and _read_metadata(seq_dir / name).get("topic") == topic
+    )
 
-    declared = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
-    if declared.get(name, {}).get("kind") != "raw":
-        return False
-    try:
-        meta = yaml.safe_load((seq_dir / name / "metadata.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
-        return False
-    return isinstance(meta, dict) and meta.get("topic") == topic
+
+def _refuse_foreign_channels(seq_dir: Path, names: Iterable[str]) -> None:
+    """Refuse to replace a channel, or a folder, that no extraction wrote.
+
+    Every version names the topic in the ``metadata.yaml`` of the channels it
+    extracts. A raw channel without one, in a sequence whose extraction lists
+    it, may have lost that file: it is replaced, with a warning.
+    """
+    declared = _declared(seq_dir)
+    for name in names:
+        path = seq_dir / name
+        if not path.exists() or (path.is_dir() and not any(path.iterdir())):
+            continue
+        kind = declared.get(name, {}).get("kind")
+        if kind != "preprocess" and "topic" in _read_metadata(path):
+            continue
+        if kind == "raw" and name in (_read_metadata(seq_dir).get("channels") or ()):
+            warnings.warn(
+                f"The channel '{name}' of {seq_dir} has no readable metadata.yaml "
+                f"to tell its origin: it is taken for an earlier extraction and "
+                f"replaced.",
+                UserWarning,
+                stacklevel=4,
+            )
+            continue
+        raise ValueError(
+            f"{seq_dir} already has a channel or folder '{name}' that no extraction wrote "
+            f"({f'kind: {kind}' if kind else 'not declared'}): extracting the topic "
+            f"of that name would replace it. Leave the topic out, choose another "
+            f"output directory, or rename or remove '{name}' first (apairo channel "
+            f"remove {name} --path {seq_dir} --purge deletes its data)."
+        )
 
 
 def _extract(
@@ -305,7 +353,9 @@ def _extract(
             skipped_why[topic] = f"{msgtype}: not a type apairo_ros converts"
 
     skipped.extend(f"{topic} ({why})" for topic, why in skipped_why.items())
-    declare.update(_write_tf_edges(swap.staging, tf_edges))
+    edges = _write_tf_edges(swap.staging, tf_edges)
+    _refuse_foreign_channels(seq_dir, edges)  # their names were not known before
+    declare.update(edges)
     skipped.extend(sorted(tf_topics - tf_produced))
     # A requested topic that gave nothing: its earlier channel is stale.
     retired = [
@@ -322,9 +372,8 @@ def _extract(
         skipped.append(note)
         warnings.warn(f"{bag_info.path.name}: {note}", UserWarning, stacklevel=3)
 
-    earlier = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
     _write_sequence_metadata(
-        swap.staging, bag_info, (set(earlier) - set(retired)) | set(declare),
+        swap.staging, bag_info, (set(_declared(seq_dir)) - set(retired)) | set(declare),
         dropped, skipped_why,
     )
 

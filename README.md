@@ -18,7 +18,7 @@ pip install apairo-ros
 pip install "apairo-ros[mnt]"           # the Zarr MNT export
 ```
 
-Requires Python ≥ 3.11 and apairo ≥ 0.10.
+Requires Python ≥ 3.11 and apairo ≥ 0.11.1.
 
 ## Extraction
 
@@ -34,7 +34,8 @@ put in place at the end. A run that fails or is interrupted leaves the earlier
 data as they were; one that is killed is undone by the next run on the same
 sequence. The new and the earlier data are therefore on disk together for a
 moment: a channel extracted again needs its size in free space. Files of yours
-in a channel's folder (labels, notes) are kept. A sequence or a mission is only
+in a channel's folder (labels, notes) are kept, and a topic with the name of
+a channel that no extraction wrote (a preprocessor's, your own) is refused. A sequence or a mission is only
 replaced by the same bag: another one, or the same path recorded again, is
 refused.
 
@@ -152,7 +153,7 @@ them as skipped. A type is its package and its name (`vendor_msgs/Imu` is not
 ## Live — a deployed chain in a ROS 2 node
 
 The preprocessing a model was trained on, unchanged, on the robot. Needs
-apairo ≥ 0.10 (`inference()`, `load_chain()`).
+apairo ≥ 0.11.1 (`inference()`, `load_chain()`).
 
 ```python
 # training side

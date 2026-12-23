@@ -958,3 +958,91 @@ def test_an_edge_of_tf_stays_an_odometry_role(tmp_path):
     )
     assert (skipped, err) == ([], None)
     assert _shape(mission, "trajectory.zarr", "timestamps.zarr") == (5,)
+
+
+# ── a topic named like a channel no extraction wrote ──────────────────────────
+
+
+def _hand_made(seq, name, declared):
+    """A channel or folder *name* that holds work of the user."""
+    from apairo.core.config import register_raw_channel
+
+    d = seq / name
+    d.mkdir()
+    for i in range(LIDAR_COUNT):
+        np.save(d / f"{i:06d}.npy", np.full(2, 42))
+    np.savetxt(d / "timestamps.txt", np.arange(LIDAR_COUNT))
+    if declared == "preprocess":
+        register_channel(seq, name, "npys", sources=["imu"])
+    elif declared == "raw":
+        register_raw_channel(seq, name, "npys")
+
+
+@pytest.mark.parametrize("declared", ["preprocess", "raw", None])
+def test_a_topic_does_not_replace_a_channel_no_extraction_wrote(tmp_path, declared):
+    """Follow-up of RR-02: extracting /lidar replaced a channel 'lidar' made by
+    a preprocessor or by hand."""
+    info = _tiny(tmp_path)
+    seq, _ = extract_bag(info, [IMU_TOPIC], tmp_path / "out")
+    _hand_made(seq, "lidar", declared)
+    before = _tree(seq)
+    with pytest.raises(ValueError, match="'lidar'.*no extraction wrote.*remove"):
+        extract_bag(info, [LIDAR_TOPIC, IMU_TOPIC], tmp_path / "out")
+    assert _tree(seq) == before
+    extract_bag(info, [IMU_TOPIC], tmp_path / "out")  # the other topics can go on
+
+
+def test_an_edge_of_tf_does_not_replace_a_channel_no_extraction_wrote(tmp_path):
+    """Follow-up of RR-02: the channels of /tf are known once it is read."""
+    info = read_bag_info(write_tf_bag(tmp_path / "run", "ros2"))
+    seq = tmp_path / "out" / "run"
+    seq.mkdir(parents=True)
+    _hand_made(seq, "tf__odom__base_link", "preprocess")
+    before = _tree(seq)
+    with pytest.raises(ValueError, match="'tf__odom__base_link'"):
+        extract_bag(info, ["/tf"], tmp_path / "out")
+    assert _tree(seq) == before
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_the_command_line_keeps_a_channel_no_extraction_wrote(tmp_path, workers, capsys):
+    """Follow-up of RR-02, through the command line, one bag of two concerned."""
+    from apairo_ros.cli import main
+
+    for name in "ab":
+        write_tiny_bag(tmp_path / "in" / f"{name}.bag", "ros1")
+    out = tmp_path / "out"
+    seq, _ = extract_bag(read_bag_info(tmp_path / "in" / "a.bag"), [IMU_TOPIC], out)
+    _hand_made(seq, "lidar", "preprocess")
+    before = _tree(seq)
+    with pytest.raises(SystemExit) as stop:
+        main(["-i", str(tmp_path / "in"), "-o", str(out), "-t", LIDAR_TOPIC, "-w", str(workers)])
+    assert stop.value.code == 1
+    assert "no extraction wrote" in " ".join(capsys.readouterr().out.split())
+    assert _tree(seq) == before
+    assert (out / "b" / "lidar" / "timestamps.txt").is_file()
+
+
+def test_a_channel_an_extraction_wrote_can_be_extracted_again(tmp_path):
+    """Every released version names the topic in the channel's metadata.yaml,
+    whether or not the channel is still declared."""
+    info = _tiny(tmp_path)
+    seq, _ = extract_bag(info, [LIDAR_TOPIC, IMU_TOPIC], tmp_path / "out")
+    (seq / ".apairo" / "channels.yaml").unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        extract_bag(info, [LIDAR_TOPIC, IMU_TOPIC], tmp_path / "out")
+    (seq / "lidar").rename(tmp_path / "moved")  # removed by hand, still declared
+    extract_bag(info, [LIDAR_TOPIC], tmp_path / "out")
+    assert len(list((seq / "lidar").glob("*.npy"))) == LIDAR_COUNT
+
+
+def test_a_raw_channel_that_lost_its_metadata_is_replaced_and_said_so(tmp_path):
+    """Nothing tells for sure who wrote it, but the sequence's extraction lists
+    it: extracted again as before, with a warning."""
+    info = _tiny(tmp_path)
+    seq, _ = extract_bag(info, [LIDAR_TOPIC], tmp_path / "out")
+    (seq / "lidar" / "metadata.yaml").unlink()
+    with pytest.warns(UserWarning, match="'lidar'.*metadata.yaml"):
+        extract_bag(info, [LIDAR_TOPIC], tmp_path / "out")
+    assert (seq / "lidar" / "metadata.yaml").is_file()
