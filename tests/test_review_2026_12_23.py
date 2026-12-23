@@ -1076,3 +1076,27 @@ def test_a_leading_slash_is_not_another_frame_id(tmp_path):
         seq, _ = extract_bag(read_bag_info(bag), [IMU_TOPIC], tmp_path / "out")
     (channel,) = read_config(seq)["channels"].values()
     assert channel["frame"] == "imu"
+
+
+def test_a_header_stamp_is_the_float_of_its_nanoseconds(tmp_path):
+    """``ns / 1e9``, as for the receive time and apairo's own clocks: one instant
+    is one float, or an exact match takes the row before."""
+    from apairo_ros.bag_dataset import _header_stamp
+    from apairo_ros.live.node import _header_time
+
+    stamps = [1_403_636_579_758_555_392 + 1_000_003 * i for i in range(200)]
+    want = [ns / 1e9 for ns in stamps]
+    msgs = [
+        SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(
+            sec=ns // 10**9, nanosec=ns % 10**9)))
+        for ns in stamps
+    ]
+    assert [_header_stamp(m) for m in msgs] == want
+    assert [_header_time(m) for m in msgs] == want
+
+    ts = _store("ros2")
+    events = [("/tf", TF, ns, _tf_message(ts, "ros2", ns)) for ns in stamps]
+    bag = _write(tmp_path / "bag", events, ts=ts)
+    seq, _ = extract_bag(read_bag_info(bag), ["/tf"], tmp_path / "out")
+    clocks = [np.loadtxt(f).tolist() for f in seq.glob("tf*/timestamps.txt")]
+    assert clocks == [want, want]  # one per edge

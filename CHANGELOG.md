@@ -33,6 +33,9 @@ reproduction.
   mixing the channels of two recordings.
 - A topic whose `header.frame_id` changes during the bag is no longer labelled
   with the first one: its channel gets no `frame`, and a warning names them.
+- Header stamps are converted as `ns / 1e9`, like the receive time and apairo's
+  own clocks. They could differ in the last digit, so that two stamps of one
+  instant did not pair exactly.
 - `32FC1; compressedDepth` CompressedImage messages are decoded to float32
   metres (NaN where invalid) with the parameters of their header, instead of
   storing the quantised inverse depth.

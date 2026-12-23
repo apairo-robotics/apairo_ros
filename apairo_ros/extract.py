@@ -443,7 +443,7 @@ def _accumulate_tf(msg, topic: str, edges: dict, static: dict, produced: set) ->
             # in the channel's metadata.yaml), unlike the other channels,
             # which carry the bag's receive time.
             stamp = ts.header.stamp
-            t = stamp.sec + stamp.nanosec * 1e-9
+            t = (int(stamp.sec) * 10**9 + int(stamp.nanosec)) / 1e9
             edges.setdefault((topic, parent, child), []).append((t, pose))
 
 

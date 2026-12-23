@@ -54,7 +54,7 @@ def _header_stamp(msg) -> float | None:
         sec, nsec = getattr(stamp, "secs", None), getattr(stamp, "nsecs", 0)
     else:
         nsec = getattr(stamp, "nanosec", 0)
-    return None if sec is None else sec + nsec / 1e9
+    return None if sec is None else (int(sec) * 10**9 + int(nsec)) / 1e9
 
 
 class BagDataset(StreamDataset):

@@ -63,7 +63,7 @@ def _header_time(msg: Any) -> float | None:
     stamp = getattr(getattr(msg, "header", None), "stamp", None)
     if stamp is None:
         return None
-    return stamp.sec + stamp.nanosec / 1e9
+    return (int(stamp.sec) * 10**9 + int(stamp.nanosec)) / 1e9
 
 
 class ChainNode:
