@@ -74,15 +74,15 @@ def test_a_failed_extraction_leaves_nothing_behind(tmp_path, monkeypatch):
 
     info = _bag(tmp_path / "run.bag", "ros1")
     calls = {"n": 0}
-    real = extract.convert_message
+    real = np.save
 
-    def boom(msg, msgtype):
+    def boom(path, arr):  # not a message that cannot be read, which is only counted
         calls["n"] += 1
-        if calls["n"] == 4:
-            raise RuntimeError("disk on fire")  # not a per-message ValueError
-        return real(msg, msgtype)
+        if calls["n"] == 3:
+            raise RuntimeError("disk on fire")
+        real(path, arr)
 
-    monkeypatch.setattr(extract, "convert_message", boom)
+    monkeypatch.setattr(extract.np, "save", boom)
     with pytest.raises(RuntimeError):
         extract_bag(info, [LIDAR_TOPIC, IMU_TOPIC], tmp_path / "out")
     assert not (tmp_path / "out" / "run").exists()

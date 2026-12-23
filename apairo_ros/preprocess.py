@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-import shutil
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
+
+from apairo_ros._swap import recover, swapping
 
 
 @dataclass
@@ -56,17 +58,19 @@ def run_preprocessors(
 ) -> None:
     """Apply a list of preprocessors to an extracted sequence directory.
 
-    A preprocessor's output directory is emptied of an earlier run's files
-    first, and removed if the run fails. An output named like an extracted
+    A preprocessor's output replaces an earlier run's once it is complete: one
+    that fails, or cannot be built, leaves the earlier output as it was. An output named like an extracted
     (raw) channel, or like another preprocessor's output of this call, is
     refused: it would overwrite that data.
 
     Raises:
-        ValueError: An output key names an extracted channel or is used twice.
+        ValueError: An output key names an extracted channel or is used twice,
+            or a SequencePreprocessor does not give one row per timestamp.
     """
     from apairo import FramePreprocessor, SequencePreprocessor
     from apairo.core.config import config_exists, read_config, register_channel
 
+    recover(seq_dir)
     channels_meta = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
 
     outputs: set[str] = set()
@@ -75,55 +79,34 @@ def run_preprocessors(
         outputs.add(cfg.output_key)
 
     for cfg in configs:
-        out_dir = seq_dir / cfg.output_key
-        existed = out_dir.is_dir()
-        out_dir.mkdir(exist_ok=True)
-        # an earlier, longer run must leave no frame: its files are set aside,
-        # and come back if this run fails
-        aside = seq_dir / f".{cfg.output_key}.earlier"
-        shutil.rmtree(aside, ignore_errors=True)
-        for old in list(out_dir.iterdir()):
-            if old.is_file() and (
-                old.suffix == ".npy" or old.name in ("timestamps.txt", "metadata.yaml")
-            ):
-                aside.mkdir(exist_ok=True)
-                old.rename(aside / old.name)
-
+        if not issubclass(cfg.cls, (FramePreprocessor, SequencePreprocessor)):
+            raise TypeError(
+                f"{cfg.cls.__name__} is neither a FramePreprocessor "
+                "nor a SequencePreprocessor"
+            )
         preprocessor = cfg.cls()
-        timestamps_from = getattr(cfg.cls, "timestamps_from", None)
-        sources = list(cfg.key_map.values())
-
-        # Register the format written here, whatever the class declares: one
-        # .npy per frame for a frame preprocessor, one stacked .npy otherwise.
-        try:
+        with swapping(seq_dir, channels=True) as swap:
+            out_dir = swap.staging / cfg.output_key
+            out_dir.mkdir()
+            # Register the format written here, whatever the class declares: one
+            # .npy per frame for a frame preprocessor, one stacked .npy otherwise.
             if issubclass(cfg.cls, FramePreprocessor):
                 _run_frame(preprocessor, seq_dir, cfg, channels_meta, out_dir, progress_cb)
                 out_loader = "npys"
-            elif issubclass(cfg.cls, SequencePreprocessor):
+            else:
                 _run_sequence(preprocessor, seq_dir, cfg, channels_meta, out_dir)
                 out_loader = "npy"
-            else:
-                raise TypeError(
-                    f"{cfg.cls.__name__} is neither a FramePreprocessor "
-                    "nor a SequencePreprocessor"
-                )
-        except BaseException:
-            shutil.rmtree(out_dir, ignore_errors=True)  # no half-written channel
-            if existed:
-                out_dir.mkdir(exist_ok=True)
-                for old in aside.glob("*") if aside.is_dir() else ():
-                    old.rename(out_dir / old.name)
-            shutil.rmtree(aside, ignore_errors=True)
-            raise
-        shutil.rmtree(aside, ignore_errors=True)
-
-        register_channel(
-            seq_dir,
-            cfg.output_key,
-            out_loader,
-            timestamps_from=timestamps_from,
-            sources=sources or None,
-        )
+            swap.commit(
+                register=partial(
+                    register_channel,
+                    seq_dir,
+                    cfg.output_key,
+                    out_loader,
+                    timestamps_from=getattr(cfg.cls, "timestamps_from", None),
+                    sources=list(cfg.key_map.values()) or None,
+                ),
+                channels=[cfg.output_key],
+            )
 
 
 def check_output_key(output_key: str, channels: dict, taken=()) -> None:
@@ -262,5 +245,12 @@ def _run_sequence(preprocessor, seq_dir, cfg, channels_meta, out_dir):
             yield Sample(data=data, timestamp=ts)
 
     result = np.asarray(preprocessor(_iter()))
+    rows = len(result) if result.ndim else 0
+    if rows != len(timestamps):
+        raise ValueError(
+            f"{cfg.cls.__name__} gave {rows} row(s) for {len(timestamps)} "
+            f"timestamp(s) of '{ref}': a SequencePreprocessor gives one row per "
+            f"sample."
+        )
     np.save(out_dir / f"{cfg.output_key}.npy", result)
     np.savetxt(out_dir / "timestamps.txt", timestamps)

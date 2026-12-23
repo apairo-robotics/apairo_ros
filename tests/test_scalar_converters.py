@@ -235,4 +235,4 @@ def test_a_vendor_topic_is_skipped_by_the_extraction(tmp_path):
         message = ts.types[msgtype](distance=3.0)
         writer.write(conn, 1_000_000_000, getattr(ts, serialize_name)(message, msgtype))
     _, skipped = extract_bag(read_bag_info(path), ["/uwb"], tmp_path / "out")
-    assert skipped == ["/uwb (Range: not a type apairo_ros converts)"]
+    assert skipped == ["/uwb (uwb_msgs/msg/Range: not a type apairo_ros converts)"]

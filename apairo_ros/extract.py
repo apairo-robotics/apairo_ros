@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import shutil
-import tempfile
 import warnings
 from pathlib import Path
 from typing import Callable, Optional
@@ -9,17 +7,18 @@ from typing import Callable, Optional
 import numpy as np
 
 from apairo.core.config import (
-    CALIBRATION_FILE,
-    CHANNELS_FILE,
-    CONFIG_DIR,
+    config_exists,
+    read_config,
     register_raw_channel,
     register_static_transform,
     remove_channel,
 )
 
+from apairo_ros._swap import Swap, swapping
 from apairo_ros.bag import (
     BagInfo,
     colliding_channels,
+    refuse_bag_dir,
     sequence_name,
     topic_to_dir,
     topics_in_bag,
@@ -28,6 +27,7 @@ from apairo_ros.converters import (
     convert_message,
     is_frame_type,
     is_supported_msgtype,
+    is_tf_type,
     pointcloud2_field_names,
     msgtype_short,
 )
@@ -40,6 +40,12 @@ def extract_bag(
     progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[Path, list[str]]:
     """Extract selected topics from one bag to apairo channel directories.
+
+    The channels are written beside the sequence's own and put in place at the
+    end: a run that fails or is interrupted changes nothing, and one that is
+    killed is undone by the next run on the sequence. An earlier extraction is
+    therefore on disk together with the new one until the end. Files of another
+    origin in a channel's directory are kept.
 
     Args:
         bag_info: Bag metadata.
@@ -56,9 +62,10 @@ def extract_bag(
 
     Raises:
         ValueError: The sequence directory would be the bag itself (a ROS 2
-            bag extracted into its own parent directory), the sequence already
-            holds the extraction of another bag, or two selected topics map to
-            the same channel name.
+            bag extracted into its own parent directory) or another ROS 2 bag,
+            the sequence already holds the extraction of another bag (or a
+            ``metadata.yaml`` no extraction wrote), two selected topics map to
+            the same channel name, or another process is writing the sequence.
     """
     seq_dir = output_dir / sequence_name(bag_info.path)
     bag_real = bag_info.path.resolve()
@@ -70,6 +77,7 @@ def extract_bag(
             f"({seq_dir}): extracting would overwrite the bag's metadata.yaml. "
             f"Choose an output directory other than the one holding the bag."
         )
+    refuse_bag_dir(seq_dir)
 
     bag_topic_names = topics_in_bag(bag_info)
     available = [t for t in topics if t in bag_topic_names]
@@ -85,83 +93,9 @@ def extract_bag(
         # Nothing to read: opening the bag with no connection selected would
         # read all of it, and a sequence extracted earlier must stay as it is.
         return seq_dir, list(missing)
-    _refuse_other_bag(seq_dir, bag_info)
-    created = not seq_dir.exists()
-    seq_dir.mkdir(parents=True, exist_ok=True)
-    # Channel directories this run writes. What an earlier extraction left in
-    # them is set aside first and put back if the run fails, together with the
-    # sequence's declarations: a failed or interrupted run changes nothing.
-    started: list[Path] = []
-    stashed: list[tuple[Path, Path]] = []  # (channel_dir, where its old files went)
-    dropped: dict[str, list] = {}  # topic -> [count, first reason]
-    declarations = [seq_dir / "metadata.yaml"] + [
-        seq_dir / CONFIG_DIR / name for name in (CHANNELS_FILE, CALIBRATION_FILE)
-    ]
-    snapshot = {p: p.read_bytes() if p.is_file() else None for p in declarations}
-    backup = Path(tempfile.mkdtemp(prefix=".extract-backup-", dir=seq_dir))
-
-    def stash(channel_dir: Path) -> None:
-        kept = backup / str(len(stashed))
-        kept.mkdir()
-        for old in channel_dir.iterdir():
-            if old.is_file() and (
-                old.suffix == ".npy" or old.name in ("timestamps.txt", "metadata.yaml")
-            ):
-                shutil.move(str(old), kept / old.name)
-        stashed.append((channel_dir, kept))
-
-    def start_channel(channel_dir: Path) -> None:
-        if channel_dir in started:
-            return
-        if channel_dir.is_dir():
-            stash(channel_dir)
-        channel_dir.mkdir(exist_ok=True)
-        started.append(channel_dir)
-
-    def retire(channel_dir: Path) -> None:
-        """A requested topic that gave nothing: its earlier channel is stale."""
-        if channel_dir.is_dir() and channel_dir not in started:
-            stash(channel_dir)
-        try:
-            remove_channel(seq_dir, channel_dir.name)
-        except (KeyError, FileNotFoundError):
-            pass  # was never declared
-
-    def drop(topic: str, exc: Exception) -> None:
-        entry = dropped.setdefault(topic, [0, f"{type(exc).__name__}: {exc}"])
-        entry[0] += 1
-
-    try:
-        result = _extract(
-            bag_info, seq_dir, available, missing, progress_cb, start_channel, drop,
-            dropped, retire,
-        )
-    except BaseException:
-        # Nothing half-written stays: a later `init` would register it.
-        for channel_dir in started:
-            shutil.rmtree(channel_dir, ignore_errors=True)
-        for channel_dir, kept in reversed(stashed):
-            channel_dir.mkdir(exist_ok=True)
-            for old in kept.iterdir():
-                shutil.move(str(old), channel_dir / old.name)
-        for path, content in snapshot.items():
-            if content is not None:
-                path.write_bytes(content)
-            elif path.is_file():
-                path.unlink()
-        try:
-            (seq_dir / CONFIG_DIR).rmdir()
-        except OSError:
-            pass
-        shutil.rmtree(backup, ignore_errors=True)
-        if created and seq_dir.is_dir() and not any(seq_dir.iterdir()):
-            seq_dir.rmdir()
-        raise
-    shutil.rmtree(backup, ignore_errors=True)
-    for channel_dir, kept in stashed:  # a stale channel left empty goes too
-        if channel_dir.is_dir() and not any(channel_dir.iterdir()):
-            channel_dir.rmdir()
-    return result
+    with swapping(seq_dir, channels=True) as swap:
+        _refuse_other_bag(seq_dir, bag_info)
+        return _extract(bag_info, seq_dir, swap, available, missing, progress_cb)
 
 
 def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
@@ -169,7 +103,8 @@ def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
 
     An earlier path that is relative (written by an older version) means
     nothing from another directory: the bag is then the same when its name,
-    message count and duration are.
+    message count and duration are. The path of a bag recorded again under the
+    same name is not enough either: its count and duration tell.
     """
     import yaml
 
@@ -177,19 +112,34 @@ def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
     if not meta_path.is_file():
         return
     try:
-        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
-        earlier = Path(str(meta["bag"]))
-    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-        return  # not one of ours: nothing to compare with
+        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+        earlier = Path(str(meta["bag"])) if meta else None
+    except (ValueError, KeyError, TypeError, yaml.YAMLError):
+        raise ValueError(
+            f"{meta_path} was not written by an extraction, which would replace "
+            f"it. Choose another output directory, or move that file."
+        ) from None
+    if earlier is None:  # an empty file
+        return
     bag_real = bag_info.path.resolve()
+    same_content = (
+        meta.get("message_count", bag_info.message_count) == bag_info.message_count
+        and abs(float(meta.get("duration_s", bag_info.duration_s)) - bag_info.duration_s) < 1e-3
+    )
     if earlier.is_absolute() or earlier.exists():
         same = earlier.resolve() == bag_real
+        if same and not same_content:
+            raise ValueError(
+                f"{bag_real} was recorded again since the sequence "
+                f"'{seq_dir.name}' was extracted from it (it held "
+                f"{meta.get('message_count')} messages over {meta.get('duration_s')} s, "
+                f"it now holds {bag_info.message_count} over "
+                f"{bag_info.duration_s:.3f} s): extracting it would mix two "
+                f"recordings. Choose another output directory, or remove "
+                f"{seq_dir} to replace it."
+            )
     else:
-        same = (
-            earlier.name == bag_info.path.name
-            and meta.get("message_count") == bag_info.message_count
-            and abs(float(meta.get("duration_s", -1)) - bag_info.duration_s) < 1e-3
-        )
+        same = earlier.name == bag_info.path.name and same_content
     if not same:
         raise ValueError(
             f"The sequence '{seq_dir.name}' already holds an extraction of "
@@ -199,18 +149,36 @@ def _refuse_other_bag(seq_dir: Path, bag_info: BagInfo) -> None:
         )
 
 
+def _is_channel_of(seq_dir: Path, name: str, topic: str) -> bool:
+    """Whether the channel *name* is an earlier extraction of *topic* itself,
+    not a channel of another origin that happens to have its name."""
+    import yaml
+
+    declared = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
+    if declared.get(name, {}).get("kind") != "raw":
+        return False
+    try:
+        meta = yaml.safe_load((seq_dir / name / "metadata.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+    return isinstance(meta, dict) and meta.get("topic") == topic
+
+
 def _extract(
     bag_info: BagInfo,
     seq_dir: Path,
+    swap: Swap,
     available: list[str],
     missing: list[str],
     progress_cb,
-    start_channel,
-    drop,
-    dropped: dict,
-    retire,
 ) -> tuple[Path, list[str]]:
     from apairo_ros.bag import open_reader
+
+    dropped: dict[str, list] = {}  # topic -> [count, first reason]
+
+    def drop(topic: str, exc: Exception) -> None:
+        entry = dropped.setdefault(topic, [0, f"{type(exc).__name__}: {exc}"])
+        entry[0] += 1
 
     total = sum(t.msgcount for t in bag_info.topics if t.name in set(available))
 
@@ -258,7 +226,7 @@ def _extract(
 
             # /tf and /tf_static carry many parent→child edges per message;
             # demultiplex them into per-edge pose streams instead of one channel.
-            if msgtype_short(conn.msgtype) == "TFMessage":
+            if is_tf_type(conn.msgtype):
                 tf_topics.add(topic)
                 _accumulate_tf(msg, topic, tf_edges, tf_static, tf_produced)
                 done += 1
@@ -276,14 +244,14 @@ def _extract(
 
             try:
                 arr = convert_message(msg, conn.msgtype)
-            except ValueError as exc:  # a message that cannot be laid out
+            except Exception as exc:  # a message that cannot be laid out
                 drop(topic, exc)
                 arr = None
             if arr is not None:
                 if is_frame_type(conn.msgtype):
-                    channel_dir = seq_dir / topic_to_dir(topic)
+                    channel_dir = swap.staging / topic_to_dir(topic)
                     if topic not in frame_counts:
-                        start_channel(channel_dir)
+                        channel_dir.mkdir()
                     idx = frame_counts.get(topic, 0)
                     np.save(channel_dir / f"{idx:06d}.npy", arr)
                     frame_counts[topic] = idx + 1
@@ -300,52 +268,51 @@ def _extract(
     if progress_cb:
         progress_cb(total, total)
 
-    # ── Finalize on-disk channels ────────────────────────────────────────────
+    # ── Finalize the channels ────────────────────────────────────────────────
     # Frame .npy files are already written; here we only flush their sidecar
     # files (timestamps, metadata) and stack/write the buffered seq topics.
     skipped: list[str] = list(missing)
     skipped_why: dict[str, str] = {}  # topic -> type and reason, for metadata.yaml
+    declare: dict[str, tuple[str, dict]] = {}  # channel -> loader, other fields
 
     for topic in available:
         if topic in tf_topics:
             continue  # handled as per-edge channels below
         dir_name = topic_to_dir(topic)
         msgtype = msgtypes.get(topic, "unknown")
-        channel_dir = seq_dir / dir_name
+        channel_dir = swap.staging / dir_name
 
         if frame_counts.get(topic, 0) > 0:
-            timestamps = np.array(frame_timestamps[topic])
-            np.savetxt(channel_dir / "timestamps.txt", timestamps)
+            np.savetxt(channel_dir / "timestamps.txt", np.array(frame_timestamps[topic]))
             _write_channel_metadata(
                 channel_dir, topic, msgtype,
                 frame_counts[topic], pc2_fields.get(topic),
             )
-            register_raw_channel(seq_dir, dir_name, "npys", frame=frame_ids.get(topic) or None)
+            declare[dir_name] = ("npys", {"frame": frame_ids.get(topic) or None})
 
         elif topic in seq_data and seq_data[topic]:
-            start_channel(channel_dir)
             frames = seq_data[topic]
-            timestamps = np.array([ts / 1e9 for ts, _ in frames])
-            stacked = np.stack([arr for _, arr in frames])
-            np.save(channel_dir / f"{dir_name}.npy", stacked)
-            np.savetxt(channel_dir / "timestamps.txt", timestamps)
+            channel_dir.mkdir()
+            np.save(channel_dir / f"{dir_name}.npy", np.stack([arr for _, arr in frames]))
+            np.savetxt(channel_dir / "timestamps.txt", np.array([ts / 1e9 for ts, _ in frames]))
             _write_channel_metadata(channel_dir, topic, msgtype, len(frames))
-            register_raw_channel(seq_dir, dir_name, "npy", frame=frame_ids.get(topic) or None)
+            declare[dir_name] = ("npy", {"frame": frame_ids.get(topic) or None})
 
+        elif is_supported_msgtype(msgtype) or is_tf_type(msgtype):
+            reason = f" ({dropped[topic][1]})" if topic in dropped else ""
+            skipped_why[topic] = f"{msgtype_short(msgtype)}: no message could be read{reason}"
         else:
-            reason = (
-                "no message could be read" if is_supported_msgtype(msgtype)
-                else "not a type apairo_ros converts"
-            )
-            skipped_why[topic] = f"{msgtype_short(msgtype)}: {reason}"
-            skipped.append(f"{topic} ({skipped_why[topic]})")
-            retire(channel_dir)  # an earlier run's frames are not this bag's
+            skipped_why[topic] = f"{msgtype}: not a type apairo_ros converts"
 
-    for topic in missing:
-        retire(seq_dir / topic_to_dir(topic))
-    _write_tf_edges(seq_dir, tf_edges, start_channel)
-    _write_tf_calibration(seq_dir, tf_static)
+    skipped.extend(f"{topic} ({why})" for topic, why in skipped_why.items())
+    declare.update(_write_tf_edges(swap.staging, tf_edges))
     skipped.extend(sorted(tf_topics - tf_produced))
+    # A requested topic that gave nothing: its earlier channel is stale.
+    retired = [
+        name
+        for topic in (*skipped_why, *missing)
+        if (name := topic_to_dir(topic)) not in declare and _is_channel_of(seq_dir, name, topic)
+    ]
     # Messages that could not be read, on topics that otherwise were: the
     # channel is short of them, so say how many and why.
     for topic, (count, reason) in sorted(dropped.items()):
@@ -354,8 +321,27 @@ def _extract(
         note = f"{topic} ({count} message(s) could not be read: {reason})"
         skipped.append(note)
         warnings.warn(f"{bag_info.path.name}: {note}", UserWarning, stacklevel=3)
-    _write_sequence_metadata(seq_dir, bag_info, dropped, skipped_why)
 
+    earlier = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
+    _write_sequence_metadata(
+        swap.staging, bag_info, (set(earlier) - set(retired)) | set(declare),
+        dropped, skipped_why,
+    )
+
+    def register() -> None:
+        for name in retired:
+            remove_channel(seq_dir, name)
+        for name, (loader, fields) in declare.items():
+            register_raw_channel(seq_dir, name, loader, **fields)
+        _write_tf_calibration(seq_dir, tf_static)
+
+    swap.commit(
+        retire=retired,
+        register=register,
+        channels=[*retired, *declare],
+        # the key register_static_transform gives an edge
+        transforms=[f"{parent}_to_{child}" for parent, child in tf_static],
+    )
     return seq_dir, skipped
 
 
@@ -398,42 +384,32 @@ def _accumulate_tf(msg, topic: str, edges: dict, static: dict, produced: set) ->
             edges.setdefault((topic, parent, child), []).append((t, pose))
 
 
-def _write_one_edge(
-    seq_dir: Path, topic: str, parent: str, child: str, samples: list, start_channel
-) -> None:
-    """Write one dynamic transform edge as a stacked pose channel."""
-    if not samples:
-        return
-    dir_name = f"{topic_to_dir(topic)}__{parent}__{child}".replace("/", "_")
-    channel_dir = seq_dir / dir_name
-    start_channel(channel_dir)
-    samples = sorted(samples, key=lambda s: s[0])
-    timestamps = np.array([t for t, _ in samples])
-    stacked = np.stack([pose for _, pose in samples])
-    np.save(channel_dir / f"{dir_name}.npy", stacked)
-    np.savetxt(channel_dir / "timestamps.txt", timestamps)
-    _write_channel_metadata(channel_dir, f"{topic}:{parent}->{child}",
-                            "tf2_msgs/msg/TFMessage", len(samples),
-                            stamp="header")
-    register_raw_channel(seq_dir, dir_name, "npy", transform={
-        "parent": parent, "child": child, "source": topic, "format": "t_xyz_q_xyzw",
-    })
-
-
-def _write_tf_edges(seq_dir: Path, edges: dict, start_channel) -> None:
-    """Flush every dynamic transform edge to its own pose channel (faithful)."""
+def _write_tf_edges(staging: Path, edges: dict) -> dict[str, tuple[str, dict]]:
+    """Write every dynamic transform edge as its own stacked pose channel
+    (faithful). Returns their declarations: ``{channel: (loader, fields)}``."""
     names: dict[str, tuple] = {}
+    declare: dict[str, tuple[str, dict]] = {}
     for (topic, parent, child), samples in edges.items():
-        if not samples:
-            continue
         dir_name = f"{topic_to_dir(topic)}__{parent}__{child}".replace("/", "_")
-        if dir_name in names:
+        channel_dir = staging / dir_name
+        if channel_dir.exists():
             raise ValueError(
-                f"Transform edges {names[dir_name]} and {(topic, parent, child)} "
-                f"would be written to the same channel '{dir_name}'."
+                f"{names.get(dir_name, 'A topic')} and the transform edge "
+                f"{(topic, parent, child)} would be written to the same channel "
+                f"'{dir_name}'."
             )
         names[dir_name] = (topic, parent, child)
-        _write_one_edge(seq_dir, topic, parent, child, samples, start_channel)
+        channel_dir.mkdir()
+        samples = sorted(samples, key=lambda s: s[0])
+        np.save(channel_dir / f"{dir_name}.npy", np.stack([pose for _, pose in samples]))
+        np.savetxt(channel_dir / "timestamps.txt", np.array([t for t, _ in samples]))
+        _write_channel_metadata(channel_dir, f"{topic}:{parent}->{child}",
+                                "tf2_msgs/msg/TFMessage", len(samples),
+                                stamp="header")
+        declare[dir_name] = ("npy", {"transform": {
+            "parent": parent, "child": child, "source": topic, "format": "t_xyz_q_xyzw",
+        }})
+    return declare
 
 
 def _pose7_to_matrix(pose) -> np.ndarray:
@@ -480,22 +456,17 @@ def _write_channel_metadata(
 
 
 def _write_sequence_metadata(
-    seq_dir: Path, bag_info: BagInfo, dropped: dict | None = None,
-    skipped: dict | None = None,
+    directory: Path, bag_info: BagInfo, channels: set[str],
+    dropped: dict, skipped: dict,
 ) -> None:
     import yaml
-    from apairo.core.config import config_exists, read_config
-
-    channels: list[str] = []
-    if config_exists(seq_dir):
-        channels = sorted(read_config(seq_dir).get("channels", {}).keys())
 
     meta = {
         "bag": str(bag_info.path.resolve()),
         "duration_s": round(bag_info.duration_s, 3),
         "size_mb": round(bag_info.size_mb, 1),
         "message_count": bag_info.message_count,
-        "channels": channels,
+        "channels": sorted(channels),
     }
     if dropped:
         meta["dropped_messages"] = {
@@ -504,5 +475,5 @@ def _write_sequence_metadata(
         }
     if skipped:
         meta["skipped_topics"] = dict(sorted(skipped.items()))
-    with open(seq_dir / "metadata.yaml", "w") as f:
+    with open(directory / "metadata.yaml", "w") as f:
         yaml.dump(meta, f, default_flow_style=False)
