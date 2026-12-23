@@ -249,6 +249,7 @@ def _extract(
     tf_static: dict[tuple[str, str], np.ndarray] = {}
     tf_topics: set[str] = set()
     tf_produced: set[str] = set()
+    tf_lags: dict[str, list[float]] = {}
     done = 0
 
     with open_reader(bag_info.path, bag_info.typestore) as reader:
@@ -276,7 +277,9 @@ def _extract(
             # demultiplex them into per-edge pose streams instead of one channel.
             if is_tf_type(conn.msgtype):
                 tf_topics.add(topic)
-                _accumulate_tf(msg, topic, tf_edges, tf_static, tf_produced)
+                _accumulate_tf(
+                    msg, topic, timestamp_ns / 1e9, tf_edges, tf_static, tf_produced, tf_lags
+                )
                 done += 1
                 if progress_cb and done % 50 == 0:
                     progress_cb(done, total)
@@ -367,6 +370,17 @@ def _extract(
             skipped_why[topic] = f"{msgtype}: not a type apairo_ros converts"
 
     skipped.extend(f"{topic} ({why})" for topic, why in skipped_why.items())
+    for topic, lags in tf_lags.items():
+        lag = float(np.median(lags))
+        if abs(lag) > _TF_CLOCK_GAP_S:
+            warnings.warn(
+                f"{bag_info.path.name}: {topic} is stamped with its header.stamp, "
+                f"about {abs(lag):.4g} s {'before' if lag > 0 else 'after'} the bag's "
+                f"receive time, which stamps the other channels (simulated time in the "
+                f"headers?): synchronize() will not pair them.",
+                UserWarning,
+                stacklevel=3,
+            )
     edges = _write_tf_edges(swap.staging, tf_edges)
     _refuse_foreign_channels(seq_dir, edges)  # their names were not known before
     declare.update(edges)
@@ -418,14 +432,21 @@ def _is_static_tf_topic(topic: str) -> bool:
     return "static" in topic.rstrip("/").rsplit("/", 1)[-1]
 
 
-def _accumulate_tf(msg, topic: str, edges: dict, static: dict, produced: set) -> None:
+# A transform received this long after its stamp is not late: the clocks differ.
+_TF_CLOCK_GAP_S = 60.0
+
+
+def _accumulate_tf(
+    msg, topic: str, received: float, edges: dict, static: dict, produced: set, lags: dict
+) -> None:
     """Split a TFMessage into transform samples.
 
     Dynamic edges (``/tf``) accumulate into ``edges`` keyed by *source topic*
     (preserved verbatim, never merged/dropped). Static edges (``/tf_static``)
     are time-independent, so they go to ``static`` (latest value per edge) and
     become *calibration* rather than channels. ``produced`` collects the topics
-    that yielded at least one transform.
+    that yielded at least one transform, ``lags`` how long after its stamp each
+    dynamic transform was *received* (seconds, per topic).
     """
     is_static = _is_static_tf_topic(topic)
     for ts in getattr(msg, "transforms", []):
@@ -445,6 +466,7 @@ def _accumulate_tf(msg, topic: str, edges: dict, static: dict, produced: set) ->
             stamp = ts.header.stamp
             t = (int(stamp.sec) * 10**9 + int(stamp.nanosec)) / 1e9
             edges.setdefault((topic, parent, child), []).append((t, pose))
+            lags.setdefault(topic, []).append(received - t)
 
 
 def _write_tf_edges(staging: Path, edges: dict) -> dict[str, tuple[str, dict]]:

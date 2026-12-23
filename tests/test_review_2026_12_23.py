@@ -1100,3 +1100,21 @@ def test_a_header_stamp_is_the_float_of_its_nanoseconds(tmp_path):
     seq, _ = extract_bag(read_bag_info(bag), ["/tf"], tmp_path / "out")
     clocks = [np.loadtxt(f).tolist() for f in seq.glob("tf*/timestamps.txt")]
     assert clocks == [want, want]  # one per edge
+
+
+@pytest.mark.parametrize("header_ns, far", [(35 * S, True), (0, True), (1_782_735_700 * S, False)])
+def test_a_tf_clock_far_from_the_receive_time_warns(tmp_path, header_ns, far):
+    """Simulated time in the headers, wall clock in the bag: the edges pair with
+    no other channel, and nothing said so."""
+    ts, wall = _store("ros2"), 1_782_735_705 * S
+    events = [
+        ("/tf", TF, wall + i * S, _tf_message(ts, "ros2", 0, header_ns=header_ns + i * S))
+        for i in range(3)
+    ]
+    bag = _write(tmp_path / "bag", events, ts=ts)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        extract_bag(read_bag_info(bag), ["/tf"], tmp_path / "out")
+    said = [str(w.message) for w in caught if "/tf" in str(w.message)]
+    assert len(said) == (1 if far else 0), said
+    assert not far or "header.stamp" in said[0]

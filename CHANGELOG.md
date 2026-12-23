@@ -36,6 +36,9 @@ reproduction.
 - Header stamps are converted as `ns / 1e9`, like the receive time and apairo's
   own clocks. They could differ in the last digit, so that two stamps of one
   instant did not pair exactly.
+- The extraction warns when the header stamps of `/tf` are more than a minute away
+  from the receive time that stamps the other channels (a bag of a simulation):
+  `synchronize()` cannot pair them.
 - `32FC1; compressedDepth` CompressedImage messages are decoded to float32
   metres (NaN where invalid) with the parameters of their header, instead of
   storing the quantised inverse depth.

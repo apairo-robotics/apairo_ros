@@ -260,7 +260,9 @@ The same command has four names, all installed by the package:
   transform's own `header.stamp`, not with the bag's receive time as the other
   channels are; each edge channel declares it with `stamp: header` in its
   `metadata.yaml`. When a transform is received late, its stamp therefore
-  differs from the receive time of the same message.
+  differs from the receive time of the same message. With simulated time in the
+  headers and wall-clock time in the bag, the two never meet: the extraction
+  warns when they are more than a minute apart.
 - **`/tf_static`** (time-independent) goes to `calibration` — one 4x4 entry per
   edge in `.apairo/calibration.yaml`, not a channel — so a tree of fixed mounts
   stays one small file. Read it via `ds.calibration`.
