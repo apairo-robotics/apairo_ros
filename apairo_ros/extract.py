@@ -242,7 +242,7 @@ def _extract(
     seq_data: dict[str, list[tuple[int, np.ndarray]]] = {}
     msgtypes: dict[str, str] = {}
     pc2_fields: dict[str, list[str]] = {}
-    frame_ids: dict[str, str] = {}
+    frame_ids: dict[str, dict[str, None]] = {}  # in order of appearance
     # TF: dynamic edges -> one pose channel per (source, parent, child);
     # static edges (/tf_static) -> calibration (time-independent, not channels).
     tf_edges: dict[tuple[str, str, str], list[tuple[float, np.ndarray]]] = {}
@@ -282,13 +282,12 @@ def _extract(
                     progress_cb(done, total)
                 continue
 
-            # Coordinate frame of the channel, from the first message's header
-            # (ROS1 leading slash stripped). Headerless messages leave it empty.
-            if topic not in frame_ids:
-                hdr = getattr(msg, "header", None)
-                fid = getattr(hdr, "frame_id", "") if hdr is not None else ""
-                fid = fid.strip() if isinstance(fid, str) else ""
-                frame_ids[topic] = fid[1:] if fid.startswith("/") else fid
+            # Coordinate frames the headers name (ROS1 leading slash stripped).
+            # Headerless messages leave it empty.
+            hdr = getattr(msg, "header", None)
+            fid = getattr(hdr, "frame_id", "") if hdr is not None else ""
+            fid = fid.strip() if isinstance(fid, str) else ""
+            frame_ids.setdefault(topic, {})[fid.removeprefix("/")] = None
 
             try:
                 arr = convert_message(msg, conn.msgtype)
@@ -323,6 +322,21 @@ def _extract(
     skipped_why: dict[str, str] = {}  # topic -> type and reason, for metadata.yaml
     declare: dict[str, tuple[str, dict]] = {}  # channel -> loader, other fields
 
+    # A channel has one frame: with several in its headers, labelling it with the
+    # first would apply the wrong extrinsics to the others.
+    frames_of: dict[str, str | None] = {t: None for t in available}
+    for topic, ids in frame_ids.items():
+        if len(ids) == 1:
+            frames_of[topic] = next(iter(ids)) or None
+            continue
+        shown = ", ".join(repr(i) for i in list(ids)[:5]) + (", ..." if len(ids) > 5 else "")
+        warnings.warn(
+            f"{bag_info.path.name}: {topic} changes frame_id during the bag ({shown}); "
+            f"its channel gets no frame.",
+            UserWarning,
+            stacklevel=3,
+        )
+
     for topic in available:
         if topic in tf_topics:
             continue  # handled as per-edge channels below
@@ -336,7 +350,7 @@ def _extract(
                 channel_dir, topic, msgtype,
                 frame_counts[topic], pc2_fields.get(topic),
             )
-            declare[dir_name] = ("npys", {"frame": frame_ids.get(topic) or None})
+            declare[dir_name] = ("npys", {"frame": frames_of[topic]})
 
         elif topic in seq_data and seq_data[topic]:
             frames = seq_data[topic]
@@ -344,7 +358,7 @@ def _extract(
             np.save(channel_dir / f"{dir_name}.npy", np.stack([arr for _, arr in frames]))
             np.savetxt(channel_dir / "timestamps.txt", np.array([ts / 1e9 for ts, _ in frames]))
             _write_channel_metadata(channel_dir, topic, msgtype, len(frames))
-            declare[dir_name] = ("npy", {"frame": frame_ids.get(topic) or None})
+            declare[dir_name] = ("npy", {"frame": frames_of[topic]})
 
         elif is_supported_msgtype(msgtype) or is_tf_type(msgtype):
             reason = f" ({dropped[topic][1]})" if topic in dropped else ""

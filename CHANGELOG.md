@@ -31,6 +31,8 @@ reproduction.
 - Extracting a bag into a sequence whose `metadata.yaml` names another bag is
   refused with a `ValueError` proposing another output directory, instead of
   mixing the channels of two recordings.
+- A topic whose `header.frame_id` changes during the bag is no longer labelled
+  with the first one: its channel gets no `frame`, and a warning names them.
 - `32FC1; compressedDepth` CompressedImage messages are decoded to float32
   metres (NaN where invalid) with the parameters of their header, instead of
   storing the quantised inverse depth.

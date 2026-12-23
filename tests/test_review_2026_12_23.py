@@ -1046,3 +1046,33 @@ def test_a_raw_channel_that_lost_its_metadata_is_replaced_and_said_so(tmp_path):
     with pytest.warns(UserWarning, match="'lidar'.*metadata.yaml"):
         extract_bag(info, [LIDAR_TOPIC], tmp_path / "out")
     assert (seq / "lidar" / "metadata.yaml").is_file()
+
+
+@pytest.mark.parametrize("ids", [["cam_left", "cam_right", "cam_right"], ["", "cam", "cam"]])
+def test_a_topic_whose_frame_id_changes_is_not_labelled_with_the_first(tmp_path, ids):
+    ts = _store("ros2")
+    msgs = []
+    for i, fid in enumerate(ids):
+        msg = _imu_msg(ts, "ros2", (i + 1) * S)
+        msg.header.frame_id = fid
+        msgs.append((IMU_TOPIC, IMU, (i + 1) * S, msg))
+    bag = _write(tmp_path / "bag", msgs, ts=ts)
+    with pytest.warns(UserWarning, match="frame_id.*cam"):
+        seq, _ = extract_bag(read_bag_info(bag), [IMU_TOPIC], tmp_path / "out")
+    (channel,) = read_config(seq)["channels"].values()
+    assert "frame" not in channel
+
+
+def test_a_leading_slash_is_not_another_frame_id(tmp_path):
+    ts = _store("ros2")
+    msgs = []
+    for i, fid in enumerate(["/imu", "imu"]):
+        msg = _imu_msg(ts, "ros2", (i + 1) * S)
+        msg.header.frame_id = fid
+        msgs.append((IMU_TOPIC, IMU, (i + 1) * S, msg))
+    bag = _write(tmp_path / "bag", msgs, ts=ts)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*frame_id")
+        seq, _ = extract_bag(read_bag_info(bag), [IMU_TOPIC], tmp_path / "out")
+    (channel,) = read_config(seq)["channels"].values()
+    assert channel["frame"] == "imu"
