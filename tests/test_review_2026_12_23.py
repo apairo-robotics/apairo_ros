@@ -892,6 +892,21 @@ def test_a_bag_compressed_as_a_file_is_found(tmp_path, plugin):
     assert np.load(seq / "imu" / "imu.npy").shape == (1, 10)
 
 
+def test_an_unreadable_bag_gives_a_non_zero_exit_code(tmp_path, capsys):
+    """RR-20: reported in red, then "Done!" and exit code 0."""
+    from apairo_ros.cli import main
+
+    write_tiny_bag(tmp_path / "in" / "good.bag", "ros1")
+    whole = write_tiny_bag(tmp_path / "in" / "cut.bag", "ros1")
+    whole.write_bytes(whole.read_bytes()[:200])
+    argv = ["-i", str(tmp_path / "in"), "-o", str(tmp_path / "out"), "-t", LIDAR_TOPIC, "-w", "1"]
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+    assert stop.value.code == 1
+    assert (tmp_path / "out" / "good" / "lidar").is_dir()
+    assert "cut.bag" in capsys.readouterr().out.splitlines()[-1]
+
+
 def test_a_sequence_preprocessor_gives_one_row_per_timestamp(tmp_path):
     """RR-21: two rows for three timestamps were registered as valid."""
 

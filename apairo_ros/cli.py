@@ -894,8 +894,9 @@ def interactive() -> int:
 
 def _load_bags(
     input_dir: Path, names: Optional[list[str]], typestore: Optional[str] = None
-) -> list[BagInfo]:
-    """Discover and read bags under ``input_dir``, optionally filtered by name."""
+) -> tuple[list[BagInfo], list[str]]:
+    """Discover and read bags under ``input_dir``, optionally filtered by name.
+    Returns them, and the names of those that could not be read."""
     paths = find_bags(input_dir)
     if names:
         known = {n for p in paths for n in (p.name, sequence_name(p))}
@@ -908,12 +909,14 @@ def _load_bags(
         wanted = set(names)
         paths = [p for p in paths if p.name in wanted or sequence_name(p) in wanted]
     bags: list[BagInfo] = []
+    unreadable: list[str] = []
     for p in paths:
         try:
             bags.append(read_bag_info(p, typestore))
         except Exception as exc:  # noqa: BLE001
+            unreadable.append(p.name)
             console.print(f"[red]Error reading {p.name}:[/red] {exc}")
-    return bags
+    return bags, unreadable
 
 
 def _fail(msg: str) -> NoReturn:
@@ -1001,7 +1004,7 @@ def _run_headless(args: argparse.Namespace) -> int:
         return 2
 
     with console.status(f"[dim]Reading bags in {input_dir}…[/dim]"):
-        bags = _load_bags(input_dir, args.bags, args.typestore)
+        bags, unreadable = _load_bags(input_dir, args.bags, args.typestore)
     if not bags:
         console.print("[red]No readable bags found.[/red]")
         return 1
@@ -1070,7 +1073,11 @@ def _run_headless(args: argparse.Namespace) -> int:
     except ValueError as exc:  # two bags to one sequence, refused before any work
         console.print(f"[red]{exc}[/red]")
         return 1
-    return 1 if n_failed else 0
+    if unreadable:
+        console.print(
+            f"[red]{len(unreadable)} bag(s) could not be read:[/red] {', '.join(unreadable)}"
+        )
+    return 1 if n_failed or unreadable else 0
 
 
 def _build_parser(prog: str = "apairo-extractor") -> argparse.ArgumentParser:
