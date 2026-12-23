@@ -366,6 +366,35 @@ def test_a_kill_at_any_step_of_a_first_extraction_is_recovered(tmp_path):
     assert [n for n, _, tree in wrong if tree != done] == []
 
 
+@needs_fork
+def test_a_worker_killed_leaves_the_sequences_of_the_others_whole(tmp_path, monkeypatch):
+    """RR-05: one worker killed (out of memory) ends its siblings, whose bags
+    being extracted again were left half-written."""
+    bags = [_tiny(tmp_path / "in", f"{n}.bag") for n in "ab"]
+    out = tmp_path / "out"
+    run_extraction(bags, [LIDAR_TOPIC, IMU_TOPIC], out, workers=1)
+    before = _tree(out / "b")
+    real, bag = extract.convert_message, [None]
+    real_do = runner._do_bag
+
+    def do_bag(info, *args):
+        bag[0] = info.path.stem
+        return real_do(info, *args)
+
+    def slow(msg, msgtype):
+        time.sleep(0.4)
+        if bag[0] == "a":
+            time.sleep(0.4)
+            os.kill(os.getpid(), signal.SIGKILL)
+        return real(msg, msgtype)
+
+    monkeypatch.setattr(runner, "_do_bag", do_bag)
+    monkeypatch.setattr(extract, "convert_message", slow)
+    results = run_extraction(bags, [LIDAR_TOPIC, IMU_TOPIC], out, workers=2)
+    assert all(err for _, _, err in results)
+    assert _tree(out / "b") == before
+
+
 class _Twice(FramePreprocessor):
     input_keys = ["lidar"]
     output_key = "feat"
@@ -470,6 +499,72 @@ def _shape(mission, *parts):
     return zarr.open(str(mission.joinpath(*parts)), mode="r").shape
 
 
+def test_the_mission_and_the_sequence_need_two_directories(tmp_path):
+    """RR-08: with one directory for both, the mission's metadata.yaml replaced
+    the sequence's, and another run.bag was then mixed into it."""
+    info = _tiny(tmp_path)
+    cfg = MntExportConfig(points_channel="lidar", output_dir=tmp_path / "x" / ".." / "out")
+    with pytest.raises(ValueError, match="same directory"):
+        run_extraction([info], [LIDAR_TOPIC], tmp_path / "out", mnt_config=cfg, workers=1)
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_mission_is_not_written_over_a_sequence_nor_the_reverse(tmp_path):
+    """RR-08, in two runs."""
+    pytest.importorskip("zarr")
+    info = _tiny(tmp_path)
+    seq, _ = extract_bag(info, [LIDAR_TOPIC], tmp_path / "out")
+    before = _tree(seq)
+    cfg = MntExportConfig(points_channel="lidar", output_dir=tmp_path / "out")
+    (_, _, err), = run_extraction([info], [LIDAR_TOPIC], None, mnt_config=cfg, workers=1)
+    assert err and "metadata.yaml" in err
+    assert _tree(seq) == before
+
+    cfg.output_dir = tmp_path / "mnt"
+    run_extraction([info], [LIDAR_TOPIC], None, mnt_config=cfg, workers=1)
+    before = _tree(tmp_path / "mnt")
+    with pytest.raises(ValueError, match="metadata.yaml"):
+        extract_bag(info, [LIDAR_TOPIC], tmp_path / "mnt")
+    assert _tree(tmp_path / "mnt") == before
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both", "mnt_only"])
+def test_an_odometry_role_naming_tf_itself_is_refused(tmp_path, both):
+    """RR-09: /tf gives one channel per edge, none called 'tf'; the mission had
+    no trajectory and the run ended well."""
+    bag = _mnt_bag(tmp_path, "lidar", "tf")
+    mission, _, err = _export(
+        tmp_path, bag, ["/lidar", "/tf"], both, points_channel="lidar", odometry_channel="tf"
+    )
+    assert err and "edge" in err
+    assert not mission.exists()
+
+
+def test_an_odometry_role_naming_an_edge_that_is_not_there_is_refused(tmp_path):
+    """RR-09: a typing mistake in the edge's name."""
+    bag = _mnt_bag(tmp_path, "lidar", "tf")
+    mission, _, err = _export(
+        tmp_path, bag, ["/lidar", "/tf"], True,
+        points_channel="lidar", odometry_channel="tf__odom__typo",
+    )
+    assert err and "tf__odom__typo" in err
+    assert not mission.exists()
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both", "mnt_only"])
+def test_a_role_the_bag_has_no_message_for_is_reported(tmp_path, both):
+    """RR-09: the topic of a role is absent from one of the bags: its mission
+    lacks that data, and nothing said so."""
+    pytest.importorskip("zarr")
+    bag = _mnt_bag(tmp_path, "cam")
+    with pytest.warns(UserWarning, match="points"):
+        mission, skipped, err = _export(
+            tmp_path, bag, ["/lidar", "/cam"], both, points_channel="lidar", image_channel="cam"
+        )
+    assert err is None and (mission / "images.tar").is_file()
+    assert any("/lidar" in s and "points" in s for s in skipped)
+
+
 def _png(array, mode=None):
     from PIL import Image
 
@@ -561,6 +656,122 @@ def test_compressed_images_without_pillow_do_not_fail_the_bag(tmp_path, monkeypa
     assert len(skipped) == 1 and "Pillow" in skipped[0]
 
 
+def test_a_direct_mnt_export_of_a_bag_without_the_topics_says_so(tmp_path):
+    """RR-13: the whole bag was read and ended in KeyError('/cam')."""
+    bag = _mnt_bag(tmp_path, "cam")
+    mission, _, err = _export(
+        tmp_path, bag, ["/lidar", "/pose"], points_channel="lidar", odometry_channel="pose"
+    )
+    assert err.startswith("ValueError") and "/lidar" in err and "/pose" in err
+    assert not mission.exists()
+
+
+def test_roles_that_never_meet_are_refused_with_the_tolerance(tmp_path):
+    """RR-14: each role matches some frames, never the same: IndexError."""
+    ts = _store("ros2")
+    events = [("/lidar", PC2, S + i * S, _cloud_msg(ts, "ros2", S)) for i in range(4)]
+    events += [("/cam", IMG, S + i * S, _image(ts, S)) for i in (0, 1)]
+    events += [("/pose", POSE, S + i * S, _pose(ts, S)) for i in (2, 3)]
+    bag = read_bag_info(_write(tmp_path / "b", sorted(events, key=lambda e: e[2])))
+    _, _, err = _export(
+        tmp_path, bag, ["/lidar", "/cam", "/pose"],
+        points_channel="lidar", image_channel="cam", odometry_channel="pose",
+    )
+    assert err.startswith("ValueError") and "sync_tolerance" in err
+
+
+def test_images_with_alpha_are_exported_without_it(tmp_path):
+    """RR-15: "cannot write mode RGBA as JPEG", after points.zarr."""
+    pytest.importorskip("zarr")
+    bag = _mnt_bag(tmp_path, "lidar", "cam", encoding="bgra8", channels=4)
+    mission, _, err = _export(
+        tmp_path, bag, ["/lidar", "/cam"], points_channel="lidar", image_channel="cam"
+    )
+    assert err is None
+    assert sorted(p.name for p in mission.iterdir()) == [
+        "images.tar", "metadata.yaml", "points.zarr"]
+
+
+def test_images_jpeg_cannot_hold_are_refused_before_any_write(tmp_path):
+    """RR-15: two channels, or a size that changes, failed after points.zarr."""
+    pytest.importorskip("zarr")
+    bag = _mnt_bag(tmp_path, "lidar", "cam", encoding="yuv422", channels=2)
+    roles = {"points_channel": "lidar", "image_channel": "cam"}
+    mission, _, err = _export(tmp_path, bag, ["/lidar", "/cam"], **roles)
+    assert err.startswith("ValueError") and "2 channels" in err
+    assert not mission.exists()
+
+    ts = _store("ros2")
+    events = [("/lidar", PC2, S + i, _cloud_msg(ts, "ros2", S)) for i in range(2)]
+    events += [("/cam", IMG, S + i, _image(ts, S, height=4 + i)) for i in range(2)]
+    bag = read_bag_info(_write(tmp_path / "sizes", events))
+    mission, _, err = _export(tmp_path, bag, ["/lidar", "/cam"], **roles)
+    assert err.startswith("ValueError") and "size" in err
+    assert not mission.exists()
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both", "mnt_only"])
+def test_an_mnt_export_can_be_run_again(tmp_path, both):
+    """RR-16: ContainsArrayError on points.zarr; and a role no longer asked
+    for must not stay from the earlier mission."""
+    pytest.importorskip("zarr")
+    bag = _mnt_bag(tmp_path, "lidar", "cam", "pose")
+    topics = ["/lidar", "/cam", "/pose"]
+    roles = {"points_channel": "lidar", "image_channel": "cam", "odometry_channel": "pose"}
+    mission, _, err = _export(tmp_path, bag, topics, both, **roles)
+    assert err is None
+    (mission / "notes.txt").write_text("mine")
+    mission, _, err = _export(tmp_path, bag, topics, both, **roles)
+    assert err is None and _shape(mission, "points.zarr")[0] == 5
+    roles.pop("image_channel")
+    mission, _, err = _export(tmp_path, bag, topics, both, **roles)
+    assert err is None
+    assert sorted(p.name for p in mission.iterdir()) == [
+        "metadata.yaml", "notes.txt", "points.zarr", "trajectory.zarr"]
+
+
+def test_the_mission_of_another_bag_is_not_replaced(tmp_path):
+    """RR-16: running again replaces the mission of the same source only."""
+    pytest.importorskip("zarr")
+    a = _mnt_bag(tmp_path / "day1", "lidar")
+    b = _mnt_bag(tmp_path / "day2", "lidar", n=2)
+    mission, _, err = _export(tmp_path, a, ["/lidar"], points_channel="lidar")
+    assert err is None
+    before = _tree(mission)
+    _, _, err = _export(tmp_path, b, ["/lidar"], points_channel="lidar")
+    assert err and "day1" in err
+    assert _tree(mission) == before
+
+
+@needs_fork
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL], ids=["ctrl_c", "kill"])
+def test_an_mnt_export_stopped_at_any_step_is_whole(tmp_path, sig):
+    """RR-16, RR-15: a stopped export leaves the earlier mission, or is put
+    right by the next one."""
+    pytest.importorskip("zarr")
+    from apairo_ros.export_mnt import extract_bag_to_mnt
+
+    wrong = []
+
+    def work(root, roles=("/lidar", None, "/pose")):
+        info = read_bag_info(root / "bags" / "b")
+        extract_bag_to_mnt(info, root / "mnt" / "b", *roles)
+
+    def prepare(root):
+        _mnt_bag(root, "lidar", "pose", n=2)
+        work(root, ("/lidar", None, None))
+        (root / "mnt" / "b" / "notes.txt").write_text("mine")
+
+    def check(root, before, n):
+        if sig == signal.SIGKILL:
+            work(root)
+        wrong.append((n, before, _tree(root)))
+
+    _, done = _sweep(tmp_path, sig, prepare, work, check, stride=3)
+    assert [n for n, before, tree in wrong
+            if tree != done and (sig == signal.SIGKILL or tree != before)] == []
+
+
 # ── contracts ─────────────────────────────────────────────────────────────────
 
 
@@ -575,6 +786,37 @@ X.convert_message = slow
 from apairo_ros.cli import main
 main(sys.argv[1:])
 """
+
+
+@needs_fork
+def test_ctrl_c_stops_a_parallel_run(tmp_path):
+    """RR-18: the workers survived the interrupt and took the pending bags."""
+    for i in range(10):
+        write_tiny_bag(tmp_path / "in" / f"b{i}.bag", "ros1")
+    driver = tmp_path / "driver.py"
+    driver.write_text(_DRIVER)
+    out = tmp_path / "out"
+    done = lambda: len(list(out.glob("*/metadata.yaml")))  # noqa: E731
+    with open(tmp_path / "log", "w") as log:
+        p = subprocess.Popen(
+            [sys.executable, str(driver), "-i", str(tmp_path / "in"), "-o", str(out),
+             "-t", LIDAR_TOPIC, IMU_TOPIC, "-w", "2"],
+            stdout=log, stderr=log, start_new_session=True, cwd=Path(__file__).parents[1],
+        )
+    try:
+        limit = time.monotonic() + 60
+        while done() < 1 and time.monotonic() < limit:
+            time.sleep(0.05)
+        time.sleep(0.4)
+        at_interrupt = done()
+        os.killpg(p.pid, signal.SIGINT)
+        assert p.wait(60) == 130, (tmp_path / "log").read_text()
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+    assert 1 <= at_interrupt < 10
+    assert done() <= at_interrupt + 1  # one may have been at its last step
+    assert not list(out.glob("*/.extracting"))
 
 
 @pytest.mark.parametrize("plugin", ["SQLITE3", "MCAP"])
@@ -624,3 +866,28 @@ def test_a_silent_tf_is_not_called_unsupported(tmp_path, payload):
     assert len(skipped) == 1 and "no message could be read" in skipped[0]
     meta = yaml.safe_load((seq / "metadata.yaml").read_text())
     assert "no message could be read" in meta["skipped_topics"]["/tf"]
+
+
+def test_an_edge_of_tf_absent_from_a_bag_is_reported(tmp_path):
+    """RR-09: /tf itself absent from the bag is an absent topic, not a typing
+    mistake."""
+    pytest.importorskip("zarr")
+    bag = _mnt_bag(tmp_path, "lidar")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        mission, skipped, err = _export(
+            tmp_path, bag, ["/lidar", "/tf"], True,
+            points_channel="lidar", odometry_channel="tf__odom__base_link",
+        )
+    assert err is None and (mission / "points.zarr").is_dir()
+    assert any("odometry" in s for s in skipped)
+
+
+def test_an_edge_of_tf_stays_an_odometry_role(tmp_path):
+    pytest.importorskip("zarr")
+    info = read_bag_info(write_tf_bag(tmp_path / "run", "ros2"))
+    mission, skipped, err = _export(
+        tmp_path, info, ["/tf"], True, odometry_channel="tf__odom__base_link"
+    )
+    assert (skipped, err) == ([], None)
+    assert _shape(mission, "trajectory.zarr", "timestamps.zarr") == (5,)

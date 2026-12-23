@@ -13,12 +13,20 @@ import queue as _queue
 import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Optional
 
+from apairo_ros._swap import recover
 from apairo_ros.bag import BagInfo, colliding_sequences, sequence_name, topic_to_dir
-from apairo_ros.export_mnt import MntExportConfig, export_to_mnt, extract_bag_to_mnt
+from apairo_ros.converters import is_tf_type
+from apairo_ros.export_mnt import (
+    MntExportConfig,
+    _missing_role,
+    export_to_mnt,
+    extract_bag_to_mnt,
+)
 from apairo_ros.extract import extract_bag
 from apairo_ros.preprocess import PreprocessConfig, run_preprocessors
 
@@ -84,6 +92,34 @@ def topic_for_channel(channel: str | None, topics: list[str]) -> str | None:
         if topic_to_dir(t) == channel:
             return t
     return None
+
+
+def _roles_of_bag(
+    config: MntExportConfig, bag: BagInfo, topics: list[str], seq_dir: Path
+) -> tuple[MntExportConfig, list[str]]:
+    """*config* without the roles whose topic gave nothing in this bag (absent
+    from it, or no message could be read), and a note for each. A role with no
+    channel for another reason (an edge that is not in ``/tf``) is kept: the
+    export refuses it."""
+    msgtypes = {t.name: t.msgtype for t in bag.topics}
+    absent: dict[str, None] = {}
+    notes: list[str] = []
+    for role, field in (
+        ("points", "points_channel"), ("image", "image_channel"), ("odom", "odometry_channel"),
+    ):
+        channel = getattr(config, field)
+        if channel is None or (seq_dir / channel).is_dir():
+            continue
+        topic = topic_for_channel(channel, topics) or next(
+            (t for t in topics if channel.startswith(topic_to_dir(t) + "__")), None
+        )
+        if topic is not None and not is_tf_type(msgtypes.get(topic, "")):
+            absent[field] = None
+            notes.append(_missing_role(topic, role))
+    config = replace(config, **absent)
+    if notes and not (config.points_channel or config.image_channel or config.odometry_channel):
+        raise ValueError(f"No message for any MNT role: {'; '.join(notes)}.")
+    return config, notes
 
 
 @contextmanager
@@ -182,10 +218,28 @@ def _do_bag(
         def _mnt_cb(stage, done, total):
             report(f"MNT {stage}", done, max(total, 1))
 
-        export_to_mnt(seq_dir, mission_dir, mnt_config, progress_cb=_mnt_cb)
+        roles, missing = _roles_of_bag(mnt_config, bag, topics, seq_dir)
+        for note in missing:
+            warnings.warn(f"{bag.path.name}: {note}", UserWarning, stacklevel=2)
+        skipped.extend(missing)
+        export_to_mnt(seq_dir, mission_dir, roles, progress_cb=_mnt_cb)
 
     report("done", max(topic_total, 1), max(topic_total, 1))
     return skipped
+
+
+# In a worker process: set once the run is interrupted.
+_stop = None
+
+
+def _init_worker(stop) -> None:
+    global _stop
+    _stop = stop
+
+
+def _end_if_stopped() -> None:
+    if _stop is not None and _stop.is_set():
+        raise KeyboardInterrupt
 
 
 def _extract_one_bag_worker(args) -> BagResult:
@@ -193,6 +247,8 @@ def _extract_one_bag_worker(args) -> BagResult:
 
     Takes a single picklable tuple so it can be submitted directly. Returns
     ``(bag_name, skipped, error_repr)``; ``error_repr`` is None on success.
+    Once the run is interrupted, a bag under way ends at its next progress
+    report and those waiting do not start.
     """
     (bag, topics, preprocess_configs, output_dir, mnt_config,
      mnt_only, mnt_points_topic, mnt_image_topic, mnt_odom_topic, q) = args
@@ -200,8 +256,10 @@ def _extract_one_bag_worker(args) -> BagResult:
     bag_id = sequence_name(bag.path)
 
     def report(phase: str, done: int, total: int) -> None:
+        _end_if_stopped()
         q.put((bag_id, phase, done, total))
 
+    _end_if_stopped()
     try:
         skipped = _do_bag(
             bag, topics, preprocess_configs, output_dir, mnt_config,
@@ -258,6 +316,11 @@ def run_extraction(
 
     Returns:
         One ``(bag_name, skipped_topics, error_repr)`` per bag.
+
+    Raises:
+        ValueError: Refused before any work: two bags of one sequence name, an
+            MNT role that names no channel of the run, or one directory for
+            both outputs.
     """
     preprocess_configs = list(preprocess_configs)
     mnt_only = output_dir is None
@@ -274,6 +337,16 @@ def run_extraction(
             f"Extract them into separate output directories, or rename one."
         )
     check_mnt_roles(mnt_config, topics, preprocess_configs, mnt_only)
+    if (
+        mnt_config is not None
+        and not mnt_only
+        and mnt_config.output_dir.resolve() == output_dir.resolve()
+    ):
+        raise ValueError(
+            f"The apairo and the MNT output are the same directory "
+            f"({output_dir}): a sequence and its mission would overwrite each "
+            f"other's metadata.yaml. Choose two directories."
+        )
     if not mnt_only:
         output_dir.mkdir(parents=True, exist_ok=True)
     if mnt_config is not None:
@@ -323,23 +396,40 @@ def run_extraction(
             except _queue.Empty:
                 pass
 
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as executor:
+        stop = ctx.Event()
+        killed: list[BagInfo] = []
+        with ProcessPoolExecutor(
+            max_workers=workers, mp_context=ctx, initializer=_init_worker, initargs=(stop,)
+        ) as executor:
             pending = {
                 executor.submit(_extract_one_bag_worker, (bag, *bag_args, q)): bag
                 for bag in bags
             }
-            while pending:
-                _drain()
-                for fut in [f for f in pending if f.done()]:
-                    bag = pending.pop(fut)
-                    try:
-                        _finish(*fut.result())
-                    except Exception as exc:  # noqa: BLE001 — a killed worker
-                        # (out of memory) breaks the pool: every bag still
-                        # unfinished fails with it, the others are kept.
-                        _finish(bag.path.name, [], repr(exc))
-                time.sleep(0.05)
+            try:
+                while pending:
+                    _drain()
+                    for fut in [f for f in pending if f.done()]:
+                        bag = pending.pop(fut)
+                        try:
+                            _finish(*fut.result())
+                        except Exception as exc:  # noqa: BLE001 — a killed worker
+                            # (out of memory) breaks the pool: every bag still
+                            # unfinished fails with it, the others are kept.
+                            killed.append(bag)
+                            _finish(bag.path.name, [], repr(exc))
+                    time.sleep(0.05)
+            except BaseException:  # Ctrl+C: the pool would run all that is left
+                stop.set()
+                executor.shutdown(wait=True, cancel_futures=True)
+                raise
             _drain()
+        # The pool is gone, and its workers with it: what they were writing
+        # was never put in place, and is removed now rather than at a next run.
+        for bag in killed:
+            for parent in (output_dir, mnt_config.output_dir if mnt_config else None):
+                if parent is not None:
+                    with suppress(ValueError, OSError):  # left for the next run
+                        recover(parent / sequence_name(bag.path))
 
     _finalize_dataset(output_dir, mnt_only)
     return results

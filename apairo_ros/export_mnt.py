@@ -22,7 +22,11 @@ keep their message nearest in time (within ``sync_tolerance``), and
 ``timestamps.zarr`` is the reference clock. A reference frame with no such
 message for some role is left out, with a warning and the count in
 ``metadata.yaml`` (``unmatched_frames``). Images are uint8 JPEG: any other
-dtype is refused, not clipped.
+dtype is refused, not clipped. An alpha channel is dropped (JPEG has none);
+images of two channels, or whose size changes, are refused.
+
+A mission is written aside and put in place at the end: an export that fails
+changes nothing, and running it again replaces the mission of the same source.
 """
 from __future__ import annotations
 
@@ -34,6 +38,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 import numpy as np
 
 from apairo import WRITERS
+
+from apairo_ros._swap import Swap, recover, swapping
+from apairo_ros.bag import refuse_bag_dir
 
 # Where each channel lives in a mission, relative to the mission directory.
 # The extractor owns this table: the MNT reader left apairo's core in 0.3.
@@ -47,6 +54,10 @@ _MNT_PATHS: dict[str, tuple[str, ...]] = {
 # What the odometry role accepts: the converters give these [x, y, z, qx, qy,
 # qz, qw].
 _POSE_MSGTYPES = ("Odometry", "PoseStamped", "TFMessage")  # TFMessage: an edge of /tf
+
+# What an export writes in a mission directory.
+_MISSION_FILES = ("images.tar", "points.zarr", "trajectory.zarr", "metadata.yaml")
+_ROLE_NAMES = {"points": "points", "image": "image", "odom": "odometry"}
 
 if TYPE_CHECKING:
     from apairo_ros.bag import BagInfo
@@ -95,17 +106,24 @@ def extract_bag_to_mnt(
         The topics some of whose messages could not be read, each with the
         count and the reason, as :func:`apairo_ros.extract.extract_bag` lists
         them. The messages are skipped, warned about, and recorded in the
-        mission's ``metadata.yaml``.
+        mission's ``metadata.yaml``. The topic of a role that no message could
+        be read for is in the list too, with a warning: the mission is written
+        without that role.
 
     Raises:
-        ValueError: The mission directory is a ROS 2 bag, the odometry topic is
-            not a pose, or a role has no message near a reference frame.
+        ValueError: The mission directory is a ROS 2 bag or holds the mission
+            of another source, no role has a message in this bag, the odometry
+            topic is not a pose (``/tf`` is read edge by edge, which needs an
+            extraction), a role has no message near a reference frame, or the
+            images cannot be stored as JPEG.
         TypeError: An image topic is not 8-bit.
     """
     from apairo_ros.bag import open_reader
-    from apairo_ros.converters import convert_message, msgtype_short
+    from apairo_ros.converters import convert_message, is_tf_type
 
-    _refuse_bag_dir(mission_dir)
+    refuse_bag_dir(mission_dir)
+    recover(mission_dir)
+    _refuse_other_mission(mission_dir, bag_info.path)
 
     wanted = {t for t in (points_topic, image_topic, odometry_topic) if t is not None}
     total  = sum(t.msgcount for t in bag_info.topics if t.name in wanted)
@@ -119,9 +137,21 @@ def extract_bag_to_mnt(
     # AnyReader, as extract_bag: a ROS1 file or a ROS2 directory.
     with open_reader(bag_info.path, bag_info.typestore) as reader:
         conns = [c for c in reader.connections if c.topic in wanted]
+        if not conns:  # with no connection selected, all would be read
+            raise ValueError(
+                f"{bag_info.path.name} has none of the topics of the MNT roles: "
+                f"{', '.join(sorted(wanted)) or '(no role given)'}."
+            )
         for conn in conns:
             if conn.topic == odometry_topic:
-                _require_pose(msgtype_short(conn.msgtype), conn.topic)
+                if is_tf_type(conn.msgtype):
+                    raise ValueError(
+                        f"{conn.topic}: the odometry role needs one edge of /tf, "
+                        f"which only an extraction gives as a channel "
+                        f"(<topic>__<parent>__<child>). Extract to apairo and "
+                        f"MNT together, and name that channel."
+                    )
+                _require_pose(conn.msgtype, conn.topic)
         for conn, ts_ns, rawdata in reader.messages(connections=conns):
             try:
                 msg = reader.deserialize(rawdata, conn.msgtype)
@@ -142,17 +172,27 @@ def extract_bag_to_mnt(
     if progress_cb:
         progress_cb("read", total, total)
 
-    unmatched = _write_mission(
-        mission_dir, frames, {r: np.asarray(c) for r, c in clocks.items()},
-        max_points, sync_tolerance, progress_cb,
-    )
+    skipped = [
+        f"{topic} ({count} message(s) could not be read: {reason})"
+        for topic, (count, reason) in sorted(dropped.items())
+    ]
+    skipped += [
+        _missing_role(topic, role)
+        for topic, role in role_of.items() if topic is not None and not frames[role]
+    ]
+    if not any(frames.values()):
+        raise ValueError(f"No message for any MNT role: {'; '.join(skipped)}.")
 
-    skipped = []
-    for topic, (count, reason) in sorted(dropped.items()):
-        note = f"{topic} ({count} message(s) could not be read: {reason})"
-        skipped.append(note)
+    with swapping(mission_dir, channels=False) as swap:
+        _refuse_other_mission(mission_dir, bag_info.path)
+        unmatched = _write_mission(
+            swap.staging, frames, {r: np.asarray(c) for r, c in clocks.items()},
+            max_points, sync_tolerance, progress_cb,
+        )
+        _write_metadata(swap.staging, bag_info.path, dropped, unmatched)
+        _put_mission(swap, mission_dir)
+    for note in skipped:
         warnings.warn(f"{bag_info.path.name}: {note}", UserWarning, stacklevel=2)
-    _write_metadata(mission_dir, bag_info.path, dropped, unmatched)
     return skipped
 
 
@@ -171,10 +211,24 @@ def export_to_mnt(
         mission_dir: Target MNT mission directory (will be created).
         config: Channel mapping (channel dir names).
         progress_cb: Optional callback(stage, done, total).
+
+    Raises:
+        ValueError: A role names no channel of the sequence, or one without a
+            frame; the mission directory is the sequence, a ROS 2 bag, or holds
+            the mission of another source; or as :func:`extract_bag_to_mnt`.
+        TypeError: The image channel is not 8-bit.
     """
     from apairo.core.config import config_exists, read_config
 
-    _refuse_bag_dir(mission_dir)
+    if mission_dir.resolve() == seq_dir.resolve():
+        raise ValueError(
+            f"The mission and the sequence would be the same directory "
+            f"({seq_dir}), and each has a metadata.yaml. Choose another MNT "
+            f"output directory."
+        )
+    refuse_bag_dir(mission_dir)
+    recover(mission_dir)
+    _refuse_other_mission(mission_dir, seq_dir)
 
     channels_cfg: dict = {}
     if config_exists(seq_dir):
@@ -195,31 +249,62 @@ def export_to_mnt(
         data = _load_channel_odom(odom_dir, channels_cfg.get(config.odometry_channel, {}))
         frames["odom"] = list(data)
         clocks["odom"] = _load_clock(odom_dir, len(data))
+    for role, name in (
+        ("points", config.points_channel),
+        ("image", config.image_channel),
+        ("odom", config.odometry_channel),
+    ):
+        if name and not frames[role]:
+            edge = " An edge of /tf is <topic>__<parent>__<child>." if role == "odom" else ""
+            raise ValueError(
+                f"The MNT {_ROLE_NAMES[role]} role names '{name}', which is not "
+                f"a channel of {seq_dir} with frames. Channels: "
+                f"{', '.join(sorted(channels_cfg)) or '(none declared)'}.{edge}"
+            )
 
-    unmatched = _write_mission(
-        mission_dir, frames, clocks, config.max_points, config.sync_tolerance, progress_cb
-    )
-    _write_metadata(mission_dir, seq_dir, unmatched=unmatched)
+    with swapping(mission_dir, channels=False) as swap:
+        _refuse_other_mission(mission_dir, seq_dir)
+        unmatched = _write_mission(
+            swap.staging, frames, clocks, config.max_points, config.sync_tolerance, progress_cb
+        )
+        _write_metadata(swap.staging, seq_dir, unmatched=unmatched)
+        _put_mission(swap, mission_dir)
 
 
 # ── Write helpers ──────────────────────────────────────────────────────────────
 
 
-def _refuse_bag_dir(mission_dir: Path) -> None:
-    """A mission written into a ROS 2 bag would overwrite its metadata.yaml."""
-    meta = mission_dir / "metadata.yaml"
-    is_bag = any(mission_dir.glob("*.db3")) or any(mission_dir.glob("*.mcap"))
-    if not is_bag and meta.is_file():
-        try:
-            is_bag = "rosbag2_bagfile_information" in meta.read_text(errors="replace")
-        except OSError:
-            pass
-    if is_bag:
+def _refuse_other_mission(mission_dir: Path, source: Path) -> None:
+    """Refuse to write over a mission of another source, or over files of the
+    same names that no export wrote."""
+    import yaml
+
+    present = [n for n in _MISSION_FILES if (mission_dir / n).exists()]
+    if not present:
+        return
+    earlier = None
+    try:
+        meta = yaml.safe_load((mission_dir / "metadata.yaml").read_text(encoding="utf-8"))
+        earlier = meta.get("source") if isinstance(meta, dict) else None
+    except (OSError, ValueError, yaml.YAMLError):
+        pass
+    if earlier is None or Path(earlier).resolve() != source.resolve():
         raise ValueError(
-            f"{mission_dir} is a ROS 2 bag: writing the mission there would "
-            f"overwrite its metadata.yaml and leave the bag unreadable. Choose "
-            f"an MNT output directory other than the one holding the bag."
+            f"{mission_dir} already holds {', '.join(present)}, "
+            + (f"exported from {earlier}" if earlier else "which no MNT export wrote")
+            + f": exporting {source.resolve()} there would replace it. Choose "
+            f"another MNT output directory, or remove {mission_dir}."
         )
+
+
+def _put_mission(swap: Swap, mission_dir: Path) -> None:
+    """Put the mission written in staging in place of the earlier one, whose
+    roles that are not in the new one go."""
+    swap.commit(retire=[n for n in _MISSION_FILES if (mission_dir / n).exists()])
+
+
+def _missing_role(topic: str, role: str) -> str:
+    return f"{topic} (no message for the MNT {_ROLE_NAMES[role]} role: the mission is without it)"
 
 
 def _require_pose(msgtype: str | None, what: str) -> None:
@@ -292,6 +377,12 @@ def _frame_indices(
             )
         unmatched |= far
         picks[role] = idx
+    if unmatched.all():
+        raise ValueError(
+            f"No {ref} frame has a message of every other role "
+            f"({', '.join(present[1:])}) within sync_tolerance={tolerance} s. "
+            f"Raise sync_tolerance, or export with fewer roles."
+        )
     if unmatched.any():
         kept = np.flatnonzero(~unmatched)
         picks = {
@@ -312,12 +403,17 @@ def _write_mission(
     first file is written. Returns the number of reference frames left out for
     want of a message of another role within the tolerance."""
     counts = {r: len(f) for r, f in frames.items()}
-    if not any(counts.values()):
-        mission_dir.mkdir(parents=True, exist_ok=True)
+    if not any(counts.values()):  # no role asked for
         return 0
     ref, picks, unmatched = _frame_indices(clocks, counts, tolerance)
     if frames["image"]:
-        _check_images(frames["image"])
+        frames = {**frames, "image": _jpeg_images(frames["image"])}
+    columns = {f.shape[1:] for f in frames["points"]}
+    if len(columns) > 1 or any(len(c) > 1 for c in columns):
+        raise ValueError(
+            f"The points role needs (N, C) clouds of the same C columns, got "
+            f"columns {sorted(columns)}."
+        )
     odom = None
     if frames["odom"]:
         odom = np.stack(frames["odom"])
@@ -339,7 +435,6 @@ def _write_mission(
             stacklevel=3,
         )
 
-    mission_dir.mkdir(parents=True, exist_ok=True)
     if frames["points"]:
         _write_points(mission_dir, pick("points"), max_points, progress_cb)
     if frames["image"]:
@@ -385,7 +480,8 @@ def _write_points(
     WRITERS["zarr"]().write(out, path)
 
 
-def _check_images(frames: list[np.ndarray]) -> None:
+def _jpeg_images(frames: list[np.ndarray]) -> list[np.ndarray]:
+    """The frames as JPEG can hold them, without their alpha channel."""
     bad = {str(f.dtype) for f in frames if f.dtype != np.uint8}
     if bad:
         raise TypeError(
@@ -394,6 +490,20 @@ def _check_images(frames: list[np.ndarray]) -> None:
             f"depth, so they are refused: export these channels another way "
             f"(npys, PNG), or convert them to uint8 first."
         )
+    shapes = {f.shape for f in frames}
+    if len(shapes) > 1:
+        raise ValueError(
+            f"The image role needs images of one size, got {sorted(shapes)}."
+        )
+    shape, = shapes
+    channels = shape[2] if len(shape) == 3 else 1
+    if len(shape) not in (2, 3) or channels not in (1, 3, 4):
+        raise ValueError(
+            f"The image role is stored as JPEG, grey or RGB; the frames have "
+            f"{channels} channels (shape {shape}, a YUV image for example). "
+            f"Convert them first, or export this channel another way."
+        )
+    return [f[..., :3] for f in frames] if channels == 4 else frames
 
 
 def _write_images(
@@ -467,7 +577,7 @@ def _write_metadata(
     mission_dir: Path, source: Path, dropped: dict | None = None, unmatched: int = 0
 ) -> None:
     import yaml
-    meta: dict = {"source": str(source)}
+    meta: dict = {"source": str(source.resolve())}
     if dropped:
         meta["dropped_messages"] = {
             topic: {"count": count, "reason": reason}
