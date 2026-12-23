@@ -29,7 +29,7 @@ dependencies = [
     "PyYAML",
     "questionary>=2.0.0",
     "rich>=13.0.0",
-    "apairo>=0.9",
+    "apairo>=0.10",
 ]
 
 [project.urls]

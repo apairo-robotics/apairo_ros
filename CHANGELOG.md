@@ -94,6 +94,62 @@ reproduction.
   now reads only the channels the chain needs (apairo 0.11.1). A channel the
   outputs do not read no longer changes which frames come out live.
 
+### From the review of 2026-12-23
+
+No data lost:
+
+- Channels, preprocessor outputs and MNT missions are written aside
+  (`.extracting`, in the sequence or the mission) and put in place at the end,
+  declared last. A failure or Ctrl+C at any moment leaves the earlier data and
+  the files of the user in a channel's folder as they were; what a killed run
+  leaves is undone by the next one. An extraction done again needs the space of
+  the earlier and the new channels together until it ends. Two processes
+  writing one sequence at once: the second is refused.
+- A re-extraction keeps the files it did not write in a channel's folder.
+- A requested topic that is absent from the bag, or gives nothing, removes a
+  channel only if that channel is an earlier extraction of this very topic; it
+  deleted any channel of the same name.
+- A preprocessor that cannot be built (missing weights) keeps its earlier
+  output.
+- Extracting `data/run.bag` into `data/` is refused when `data/run` is a ROS 2
+  bag, whose `metadata.yaml` was overwritten. So is a sequence directory with
+  a `metadata.yaml` that no extraction wrote, an MNT mission's included.
+
+Wrong data:
+
+- `BagDataset` gives a fresh, writable array at every read: a step editing its
+  array in place was applied once per read.
+- A 16-bit colour PNG in a CompressedImage is refused (it was reduced to 8
+  bits), and a palette PNG gives its colours, not its indices.
+- A bag recorded again at the same path is refused in the sequence of the
+  earlier one.
+- The same directory for the apairo and the MNT output is refused.
+- An MNT odometry role that names `/tf` itself, or an edge that is not there,
+  is refused. A role whose topic has no message in a bag is reported, in a
+  warning and in the skipped topics; the export is refused if no role has any.
+
+Errors:
+
+- Message types are matched with their package: a `vendor_msgs/msg/Imu` is
+  skipped with a reason instead of failing the bag. `SUPPORTED_MSGTYPES`,
+  `FRAME_MSGTYPES` and `SEQ_MSGTYPES` hold `package/Type` names. Any message
+  that fails to convert is counted and reported, for lack of Pillow too.
+- An MNT export can be run again on the same source: the mission is replaced.
+  The mission of another source is refused.
+- MNT export checks the images before writing (one size, grey or RGB) and
+  drops an alpha channel; frames that never have all their roles give the
+  documented error instead of an `IndexError`, and a bag with none of the
+  roles' topics is refused instead of a `KeyError`.
+- `BagDataset(bag)` leaves out, with a warning, the topics without a message.
+- Ctrl+C stops a parallel run: the bags waiting are not started.
+- `find_bags` finds ROS 2 bags compressed as files (`*.db3.zstd`,
+  `*.mcap.zstd`).
+- The command line exits with status 1 when a bag could not be read.
+- A `SequencePreprocessor` that does not give one row per timestamp is refused.
+- A `/tf` without a readable message is no longer called an unsupported type.
+
+Requires apairo 0.10 (`inference()`, `load_chain()`).
+
 ### From running on public datasets (2026-12-09)
 
 - `BagDataset`, `read_bag_info` (and so the extraction) now read a ROS 2

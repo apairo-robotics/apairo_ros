@@ -18,7 +18,7 @@ pip install apairo-ros
 pip install "apairo-ros[mnt]"           # the Zarr MNT export
 ```
 
-Requires Python ≥ 3.11 and apairo ≥ 0.9.
+Requires Python ≥ 3.11 and apairo ≥ 0.10.
 
 ## Extraction
 
@@ -27,6 +27,16 @@ Using [apairo](https://github.com/apairo-robotics/apairo), extract ROS bags into
 It writes the `.apairo` sidecars as it goes (per-sequence `channels.yaml`,
 root `dataset.yaml`), tags each channel with its `header.frame_id`, and handles
 `/tf` / `/tf_static` (see [Transforms](#transforms)).
+
+**Extracting again.** Channels, preprocessor outputs and MNT missions are
+written aside, in a hidden `.extracting` folder of the sequence or mission, and
+put in place at the end. A run that fails or is interrupted leaves the earlier
+data as they were; one that is killed is undone by the next run on the same
+sequence. The new and the earlier data are therefore on disk together for a
+moment: a channel extracted again needs its size in free space. Files of yours
+in a channel's folder (labels, notes) are kept. A sequence or a mission is only
+replaced by the same bag: another one, or the same path recorded again, is
+refused.
 
 
 ## Quickstart
@@ -136,7 +146,8 @@ The same arrays come out of an extraction, `BagDataset` and the live node.
 A message without a header (the `std_msgs` scalars) has the bag's receive
 time, or the node clock, even with `stamp="header"`. Other types, custom
 messages included, are not converted: the extraction and `BagDataset` name
-them as skipped. `/tf` is described under *Transforms*.
+them as skipped. A type is its package and its name (`vendor_msgs/Imu` is not
+`sensor_msgs/Imu`). `/tf` is described under *Transforms*.
 
 ## Live — a deployed chain in a ROS 2 node
 
@@ -187,6 +198,13 @@ A live source only runs a **causal** chain: `synchronize` with
 `LiveSource` refuses any other chain. A message on a channel arriving after
 its reference frame was computed is not seen by that frame: expect what the
 same recording gives, with the same message order.
+
+**Equal stamps.** The same holds for a message with exactly the stamp of the
+reference: offline the two are paired, live only if that message arrived
+first. If the reference arrives first, its frame takes the message before (and
+the very first frame is missing). Expect it with hardware-synchronised sensors
+and `stamp="header"`, or with `use_sim_time` and a coarse clock. When it
+matters, take as `reference` the channel that arrives last.
 
 `rclpy` is not a dependency: it comes with a ROS 2 distribution
 (`source /opt/ros/<distro>/setup.bash`), and `ChainNode` only uses the node
