@@ -112,6 +112,32 @@ It is the source to replay a deployed chain on, to check a deployment
 against a recording (`deployed.on(bag)`, see apairo's *Inference &
 Deployment*). Messages are held in memory: choose the topics you need.
 
+## Converted messages
+
+The same arrays come out of an extraction, `BagDataset` and the live node.
+
+| Message | One sample |
+|---|---|
+| `sensor_msgs/PointCloud2` | `(N, C)`, one column per field (`fields` in the channel's `metadata.yaml`) |
+| `sensor_msgs/PointCloud` | `(N, 3 + channels)` float32: x, y, z, then the channels |
+| `sensor_msgs/LaserScan` | `(N,)` float32 ranges |
+| `sensor_msgs/Image`, `CompressedImage` | `(H, W)` or `(H, W, C)`, RGB order |
+| `sensor_msgs/Imu` | `(10,)` float64: linear acceleration xyz, angular velocity xyz, orientation xyzw |
+| `geometry_msgs/Twist`, `TwistStamped`, `TwistWithCovarianceStamped` | `(6,)` float64: linear xyz, angular xyz |
+| `nav_msgs/Odometry`, `geometry_msgs/PoseStamped` | `(7,)` float64: x, y, z, qx, qy, qz, qw |
+| `geometry_msgs/WrenchStamped` | `(6,)` float64: force xyz, torque xyz |
+| `sensor_msgs/NavSatFix` | `(3,)` float64: latitude, longitude, altitude |
+| `sensor_msgs/MagneticField` | `(3,)` float64: x, y, z (tesla) |
+| `sensor_msgs/Range` | `(4,)` float64: range, min_range, max_range, field_of_view |
+| `sensor_msgs/BatteryState` | `(7,)` float64: voltage, temperature, current, charge, capacity, design_capacity, percentage |
+| `sensor_msgs/FluidPressure`, `Temperature`, `RelativeHumidity`, `Illuminance` | `(1,)` float64: the reading (no variance) |
+| `std_msgs/Bool`, `Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64` | `(1,)`, in the message's type |
+
+A message without a header (the `std_msgs` scalars) has the bag's receive
+time, or the node clock, even with `stamp="header"`. Other types, custom
+messages included, are not converted: the extraction and `BagDataset` name
+them as skipped. `/tf` is described under *Transforms*.
+
 ## Live — a deployed chain in a ROS 2 node
 
 The preprocessing a model was trained on, unchanged, on the robot. Needs

@@ -24,8 +24,38 @@ SEQ_MSGTYPES: frozenset[str] = frozenset({
     "WrenchStamped",
 })
 
-# Everything convert_message() can handle.
-SUPPORTED_MSGTYPES: frozenset[str] = FRAME_MSGTYPES | SEQ_MSGTYPES
+# Standard messages with names a vendor package is likely to reuse (Range,
+# Temperature, Int32...): matched with their package, unlike the names above.
+# sensor_msgs readings -> their columns, float64; the variance is not kept.
+_SENSOR_COLUMNS: dict[str, tuple[str, ...]] = {
+    "MagneticField": ("x", "y", "z"),
+    "Range": ("range", "min_range", "max_range", "field_of_view"),
+    "FluidPressure": ("fluid_pressure",),
+    "Temperature": ("temperature",),
+    "RelativeHumidity": ("relative_humidity",),
+    "Illuminance": ("illuminance",),
+    "BatteryState": (
+        "voltage", "temperature", "current", "charge", "capacity",
+        "design_capacity", "percentage",
+    ),
+}
+# std_msgs scalars -> one column, in the message's own type (an int64 counter
+# would lose values as float64).
+_STD_DTYPES: dict[str, type] = {
+    "Bool": np.bool_,
+    "Int8": np.int8, "Int16": np.int16, "Int32": np.int32, "Int64": np.int64,
+    "UInt8": np.uint8, "UInt16": np.uint16, "UInt32": np.uint32, "UInt64": np.uint64,
+    "Float32": np.float32, "Float64": np.float64,
+}
+
+# Everything convert_message() can handle: short names, and package/name for
+# the standard messages matched with their package.
+SUPPORTED_MSGTYPES: frozenset[str] = (
+    FRAME_MSGTYPES
+    | SEQ_MSGTYPES
+    | {f"sensor_msgs/{name}" for name in _SENSOR_COLUMNS}
+    | {f"std_msgs/{name}" for name in _STD_DTYPES}
+)
 
 # PointCloud2 datatype enum → numpy dtype
 _PC2_DTYPE: dict[int, type] = {
@@ -45,13 +75,21 @@ def msgtype_short(msgtype: str) -> str:
     return msgtype.split("/")[-1]
 
 
+def _qualified(msgtype: str) -> str:
+    """'sensor_msgs/msg/Range' and 'sensor_msgs/Range' → 'sensor_msgs/Range'"""
+    return f"{msgtype.split('/')[0]}/{msgtype_short(msgtype)}"
+
+
 def is_frame_type(msgtype: str) -> bool:
     return msgtype_short(msgtype) in FRAME_MSGTYPES
 
 
 def is_supported_msgtype(msgtype: str) -> bool:
     """Whether convert_message() can turn this message type into an array."""
-    return msgtype_short(msgtype) in SUPPORTED_MSGTYPES
+    return (
+        msgtype_short(msgtype) in SUPPORTED_MSGTYPES
+        or _qualified(msgtype) in SUPPORTED_MSGTYPES
+    )
 
 
 def convert_message(msg, msgtype: str) -> np.ndarray | None:
@@ -92,7 +130,16 @@ def convert_message(msg, msgtype: str) -> np.ndarray | None:
     if short == "WrenchStamped":
         f, t = msg.wrench.force, msg.wrench.torque
         return np.array([f.x, f.y, f.z, t.x, t.y, t.z], dtype=np.float64)
-    return None
+    if _qualified(msgtype) not in SUPPORTED_MSGTYPES:
+        return None
+    if short == "MagneticField":
+        b = msg.magnetic_field
+        return np.array([b.x, b.y, b.z], dtype=np.float64)
+    if short in _SENSOR_COLUMNS:
+        return np.array(
+            [getattr(msg, name) for name in _SENSOR_COLUMNS[short]], dtype=np.float64
+        )
+    return np.array([msg.data], dtype=_STD_DTYPES[short])
 
 
 def pointcloud2_field_names(msg) -> list[str]:

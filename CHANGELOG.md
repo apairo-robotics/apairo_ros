@@ -5,6 +5,15 @@
 Found by the review of 2026-12-09, each with a test built from its
 reproduction.
 
+### Added
+
+- `BagDataset`, the extraction and the live node convert the `sensor_msgs`
+  readings `MagneticField`, `Range`, `FluidPressure`, `Temperature`,
+  `RelativeHumidity`, `Illuminance` and `BatteryState`, and the `std_msgs`
+  scalars (`Bool`, `Int8` to `UInt64`, `Float32`, `Float64`); columns and
+  dtypes are in the README. `BagDataset(path)` without `topics=` therefore has
+  more channels on a bag that carries such topics.
+
 ### Fixed
 
 - `extract_bag` no longer reads a whole bag, nor strips the timestamps of an
