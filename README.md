@@ -18,7 +18,7 @@ pip install apairo-ros
 pip install "apairo-ros[mnt]"           # the Zarr MNT export
 ```
 
-Requires Python ≥ 3.11 and apairo ≥ 0.11.1.
+Requires Python ≥ 3.11 and apairo ≥ 0.12.
 
 ## Extraction
 
@@ -153,7 +153,7 @@ them as skipped. A type is its package and its name (`vendor_msgs/Imu` is not
 ## Live — a deployed chain in a ROS 2 node
 
 The preprocessing a model was trained on, unchanged, on the robot. Needs
-apairo ≥ 0.11.1 (`inference()`, `load_chain()`).
+apairo ≥ 0.12 (`inference()`, `load_chain()`).
 
 ```python
 # training side

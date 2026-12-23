@@ -99,7 +99,7 @@ reproduction.
   edge keeps the transform's own `header.stamp`, while the other channels are
   stamped at reception (README, Transforms).
 - `LiveSource` and `ChainNode` give the frames of `Chain.on(source)`, which
-  now reads only the channels the chain needs (apairo 0.11.1). A channel the
+  now reads only the channels the chain needs (apairo 0.12). A channel the
   outputs do not read no longer changes which frames come out live.
 
 ### From the review of 2026-12-23
@@ -159,7 +159,7 @@ Errors:
 - A `SequencePreprocessor` that does not give one row per timestamp is refused.
 - A `/tf` without a readable message is no longer called an unsupported type.
 
-Requires apairo 0.11.1: `Chain.on` reads only the channels the chain needs, and
+Requires apairo 0.12: `Chain.on` reads only the channels the chain needs, and
 the image writer takes the mono images of an MNT export.
 
 ### From running on public datasets (2026-12-09)

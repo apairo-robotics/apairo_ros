@@ -29,7 +29,7 @@ dependencies = [
     "PyYAML",
     "questionary>=2.0.0",
     "rich>=13.0.0",
-    "apairo>=0.11.1",
+    "apairo>=0.12",
 ]
 
 [project.urls]
@@ -38,8 +38,8 @@ Repository = "https://github.com/apairo-robotics/apairo_ros"
 Issues = "https://github.com/apairo-robotics/apairo_ros/issues"
 
 [project.optional-dependencies]
-mnt = ["zarr>=2.0", "Pillow"]
-dev = ["pytest>=7.0", "Pillow"]
+mnt = ["zarr>=3.0", "Pillow"]
+dev = ["pytest>=7.0", "Pillow", "zarr>=3.0"]
 
 [project.scripts]
 apairo-extractor = "apairo_ros.cli:main"
