@@ -237,16 +237,46 @@ def find_bags(directory: Path) -> list[Path]:
     """Find ROS1 (``*.bag`` files) and ROS2 (directories) bags under ``directory``.
 
     A ROS2 bag is identified by a ``metadata.yaml`` alongside a storage file
-    (``*.db3`` or ``*.mcap``); the storage-file check avoids matching the
-    ``metadata.yaml`` this tool writes into its own output sequence dirs.
+    (``*.db3`` or ``*.mcap``, or either compressed whole, ``*.db3.zstd``); the
+    storage-file check avoids matching the ``metadata.yaml`` this tool writes
+    into its own output sequence dirs.
     """
     ros1 = list(directory.rglob("*.bag"))
     ros2 = [
         meta.parent
         for meta in directory.rglob("metadata.yaml")
-        if any(meta.parent.glob("*.db3")) or any(meta.parent.glob("*.mcap"))
+        if _has_ros2_storage(meta.parent)
     ]
     return sorted(set(ros1 + ros2))
+
+
+def _has_ros2_storage(directory: Path) -> bool:
+    return any(
+        any(directory.glob(pattern))
+        for pattern in ("*.db3", "*.mcap", "*.db3.zstd", "*.mcap.zstd")
+    )
+
+
+def refuse_bag_dir(directory: Path) -> None:
+    """Refuse to write into a ROS 2 bag: its ``metadata.yaml`` would be
+    overwritten.
+
+    Raises:
+        ValueError: *directory* is a ROS 2 bag.
+    """
+    meta = directory / "metadata.yaml"
+    is_bag = _has_ros2_storage(directory)
+    if not is_bag and meta.is_file():
+        try:
+            is_bag = "rosbag2_bagfile_information" in meta.read_text(errors="replace")
+        except OSError:
+            pass
+    if is_bag:
+        raise ValueError(
+            f"{directory} is a ROS 2 bag: writing there would overwrite its "
+            f"metadata.yaml and leave the bag unreadable. Choose an output "
+            f"directory other than the one holding the bag."
+        )
 
 
 def topic_to_dir(topic: str) -> str:

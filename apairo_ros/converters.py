@@ -2,30 +2,31 @@ from __future__ import annotations
 
 import numpy as np
 
+# Types are matched with their package, as ``package/Type``: a vendor's Imu or
+# PointCloud has other fields.
+
 # Message types that produce one file per frame (npys loader)
 FRAME_MSGTYPES: frozenset[str] = frozenset({
-    "PointCloud2",
-    "Image",
-    "CompressedImage",
-    "LaserScan",
-    "PointCloud",
+    "sensor_msgs/PointCloud2",
+    "sensor_msgs/Image",
+    "sensor_msgs/CompressedImage",
+    "sensor_msgs/LaserScan",
+    "sensor_msgs/PointCloud",
 })
 
 # Message types stored as a single stacked .npy (one row per message).
 # Keep in sync with the branches in convert_message().
 SEQ_MSGTYPES: frozenset[str] = frozenset({
-    "Imu",
-    "Twist",
-    "TwistStamped",
-    "TwistWithCovarianceStamped",
-    "Odometry",
-    "NavSatFix",
-    "PoseStamped",
-    "WrenchStamped",
+    "sensor_msgs/Imu",
+    "geometry_msgs/Twist",
+    "geometry_msgs/TwistStamped",
+    "geometry_msgs/TwistWithCovarianceStamped",
+    "nav_msgs/Odometry",
+    "sensor_msgs/NavSatFix",
+    "geometry_msgs/PoseStamped",
+    "geometry_msgs/WrenchStamped",
 })
 
-# Standard messages with names a vendor package is likely to reuse (Range,
-# Temperature, Int32...): matched with their package, unlike the names above.
 # sensor_msgs readings -> their columns, float64; the variance is not kept.
 _SENSOR_COLUMNS: dict[str, tuple[str, ...]] = {
     "MagneticField": ("x", "y", "z"),
@@ -48,8 +49,7 @@ _STD_DTYPES: dict[str, type] = {
     "Float32": np.float32, "Float64": np.float64,
 }
 
-# Everything convert_message() can handle: short names, and package/name for
-# the standard messages matched with their package.
+# Everything convert_message() can handle, as package/Type.
 SUPPORTED_MSGTYPES: frozenset[str] = (
     FRAME_MSGTYPES
     | SEQ_MSGTYPES
@@ -77,19 +77,21 @@ def msgtype_short(msgtype: str) -> str:
 
 def _qualified(msgtype: str) -> str:
     """'sensor_msgs/msg/Range' and 'sensor_msgs/Range' → 'sensor_msgs/Range'"""
-    return f"{msgtype.split('/')[0]}/{msgtype_short(msgtype)}"
+    return msgtype.replace("/msg/", "/", 1)
 
 
 def is_frame_type(msgtype: str) -> bool:
-    return msgtype_short(msgtype) in FRAME_MSGTYPES
+    return _qualified(msgtype) in FRAME_MSGTYPES
+
+
+def is_tf_type(msgtype: str) -> bool:
+    """``/tf`` and ``/tf_static``: the extraction splits them into edges."""
+    return _qualified(msgtype) == "tf2_msgs/TFMessage"
 
 
 def is_supported_msgtype(msgtype: str) -> bool:
     """Whether convert_message() can turn this message type into an array."""
-    return (
-        msgtype_short(msgtype) in SUPPORTED_MSGTYPES
-        or _qualified(msgtype) in SUPPORTED_MSGTYPES
-    )
+    return _qualified(msgtype) in SUPPORTED_MSGTYPES
 
 
 def convert_message(msg, msgtype: str) -> np.ndarray | None:
@@ -100,6 +102,8 @@ def convert_message(msg, msgtype: str) -> np.ndarray | None:
             as its header says (a truncated cloud, an unknown image encoding).
             Callers count and report such messages; none is read by guessing.
     """
+    if not is_supported_msgtype(msgtype):
+        return None
     short = msgtype_short(msgtype)
 
     if short == "PointCloud2":
@@ -130,8 +134,6 @@ def convert_message(msg, msgtype: str) -> np.ndarray | None:
     if short == "WrenchStamped":
         f, t = msg.wrench.force, msg.wrench.torque
         return np.array([f.x, f.y, f.z, t.x, t.y, t.z], dtype=np.float64)
-    if _qualified(msgtype) not in SUPPORTED_MSGTYPES:
-        return None
     if short == "MagneticField":
         b = msg.magnetic_field
         return np.array([b.x, b.y, b.z], dtype=np.float64)
@@ -281,7 +283,7 @@ def _image(msg) -> np.ndarray:
 def _compressed_image(msg) -> np.ndarray:
     """A CompressedImage decoded with Pillow. image_transport's
     ``compressedDepth`` puts a 12-byte header before the PNG, skipped here. A
-    16-bit depth PNG gives the raw depth. A ``32FC1`` depth was quantised by
+    16-bit depth PNG gives the raw depth; a 16-bit colour PNG is refused. A ``32FC1`` depth was quantised by
     the publisher as an inverse depth; its header carries the two parameters
     to undo it, so the array returned is float32 metres (NaN where invalid)."""
     import io
@@ -302,7 +304,14 @@ def _compressed_image(msg) -> np.ndarray:
             inverse_depth = (quant_a, quant_b)
         data = data[12:]
     try:
-        img = np.array(PILImage.open(io.BytesIO(data)))
+        picture = PILImage.open(io.BytesIO(data))
+        # The bit depth and colour type of a PNG, in its first chunk. Pillow
+        # reads 16-bit colours as 8-bit ones, without a word.
+        if picture.format == "PNG" and data[24] == 16 and data[25] in (2, 4, 6):
+            raise ValueError("a 16-bit PNG of several channels, which Pillow reduces to 8")
+        if picture.mode == "P":  # its values are indices in a palette
+            picture = picture.convert("RGB")
+        img = np.array(picture)
         if inverse_depth is not None:
             quant_a, quant_b = inverse_depth
             inv = img.astype(np.float32)
