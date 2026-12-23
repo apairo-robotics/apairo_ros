@@ -34,6 +34,7 @@ from pathlib import Path
 import numpy as np
 from apairo.dataset.stream import StreamDataset
 
+from apairo_ros._fresh import FreshCopies
 from apairo_ros.bag import colliding_channels, topic_to_dir
 from apairo_ros.converters import (
     convert_message,
@@ -53,7 +54,7 @@ def _header_stamp(msg) -> float | None:
         sec, nsec = getattr(stamp, "secs", None), getattr(stamp, "nsecs", 0)
     else:
         nsec = getattr(stamp, "nanosec", 0)
-    return None if sec is None else sec + nsec / 1e9
+    return None if sec is None else (int(sec) * 10**9 + int(nsec)) / 1e9
 
 
 class BagDataset(StreamDataset):
@@ -64,13 +65,18 @@ class BagDataset(StreamDataset):
         topics: Which topics to read, and under which channel names:
 
             - ``None``: every topic whose message type the extractor
-              converts, named as the extractor names them;
+              converts, named as the extractor names them; those the bag
+              holds no message of are left out, with a warning;
             - a list of topics, named as the extractor names them;
             - a dict ``{channel: topic}``, to choose the names (to match the
               channels a chain was trained on).
         stamp: ``"receive"`` (default) stamps a message with the time the bag
             recorded it, as the extractor does; ``"header"`` uses the
             message's ``header.stamp`` (messages are then sorted by it).
+        typestore: Name of the message types to read a bag that holds no
+            definitions with (a ROS 2 sqlite3 bag recorded before Iron), a
+            ``rosbags.typesys.Stores`` value such as ``"ros2_foxy"``. Default
+            ``"ros2_humble"``; a bag with definitions ignores it.
 
     Raises:
         FileNotFoundError: If *path* does not exist.
@@ -84,8 +90,9 @@ class BagDataset(StreamDataset):
         topics: dict[str, str] | list[str] | None = None,
         *,
         stamp: str = "receive",
+        typestore: str | None = None,
     ) -> None:
-        from rosbags.highlevel import AnyReader
+        from apairo_ros.bag import open_reader
 
         path = Path(path)
         if not path.exists():
@@ -93,7 +100,7 @@ class BagDataset(StreamDataset):
         if stamp not in ("receive", "header"):
             raise ValueError(f"stamp must be 'receive' or 'header', got {stamp!r}.")
 
-        with AnyReader([path]) as reader:
+        with open_reader(path, typestore) as reader:
             msgtypes: dict[str, str] = {}
             for conn in reader.connections:
                 msgtypes.setdefault(conn.topic, conn.msgtype)
@@ -139,14 +146,22 @@ class BagDataset(StreamDataset):
                 )
 
         empty = [f"{c} ({channels[c]})" for c in channels if not items[c]]
-        if empty:
+        if empty and topics is None and len(empty) < len(channels):
+            warnings.warn(
+                f"{path.name}: no message could be read on {', '.join(empty)}; "
+                f"left out.",
+                UserWarning,
+                stacklevel=2,
+            )
+            channels = {c: t for c, t in channels.items() if items[c]}
+        elif empty:
             raise ValueError(f"No message could be read on: {', '.join(empty)} in {path}.")
 
         streams = {}
         for channel in channels:
             ts = np.asarray(stamps[channel], dtype=np.float64)
             order = np.argsort(ts, kind="stable")
-            streams[channel] = (ts[order], [items[channel][i] for i in order])
+            streams[channel] = (ts[order], FreshCopies([items[channel][i] for i in order]))
         super().__init__(streams)
         self.path = path
         self.topics = dict(channels)

@@ -159,10 +159,10 @@ def _sample_message_bytes(bag: BagInfo, topics: set[str]) -> dict[str, int]:
     Returns {topic: bytes_per_message}; unsupported topics map to 0 (they are
     skipped at extraction, so they contribute nothing to the output).
     """
-    from rosbags.highlevel import AnyReader
+    from apairo_ros.bag import open_reader
 
     sizes: dict[str, int] = {}
-    with AnyReader([bag.path]) as reader:
+    with open_reader(bag.path, bag.typestore) as reader:
         conns = [c for c in reader.connections if c.topic in topics]
         wanted = {c.topic for c in conns}
         for conn, _ts, raw in reader.messages(connections=conns):

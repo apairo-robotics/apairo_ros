@@ -48,13 +48,13 @@ def _make_bags(d, fmt, names=("a", "b")):
 
 def test_load_bags_filters_by_name(tmp_path, fmt):
     _make_bags(tmp_path, fmt, names=("a", "b", "c"))
-    bags = _load_bags(tmp_path, ["a", "c"])
+    bags, _ = _load_bags(tmp_path, ["a", "c"])
     assert {b.path.stem for b in bags} == {"a", "c"}
 
 
 def test_load_bags_all_when_unfiltered(tmp_path, fmt):
     _make_bags(tmp_path, fmt, names=("a", "b"))
-    assert len(_load_bags(tmp_path, None)) == 2
+    assert len(_load_bags(tmp_path, None)[0]) == 2
 
 
 def test_parser_defaults_to_interactive():

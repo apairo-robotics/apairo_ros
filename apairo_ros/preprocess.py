@@ -4,9 +4,12 @@ import importlib.util
 import inspect
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
+
+from apairo_ros._swap import recover, swapping
 
 
 @dataclass
@@ -53,40 +56,85 @@ def run_preprocessors(
     configs: list[PreprocessConfig],
     progress_cb=None,
 ) -> None:
-    """Apply a list of preprocessors to an extracted sequence directory."""
+    """Apply a list of preprocessors to an extracted sequence directory.
+
+    A preprocessor's output replaces an earlier run's once it is complete: one
+    that fails, or cannot be built, leaves the earlier output as it was. An output named like an extracted
+    (raw) channel, or like another preprocessor's output of this call, is
+    refused: it would overwrite that data.
+
+    Raises:
+        ValueError: An output key names an extracted channel or is used twice,
+            or a SequencePreprocessor does not give one row per timestamp.
+    """
     from apairo import FramePreprocessor, SequencePreprocessor
     from apairo.core.config import config_exists, read_config, register_channel
 
+    recover(seq_dir)
     channels_meta = read_config(seq_dir).get("channels", {}) if config_exists(seq_dir) else {}
 
+    outputs: set[str] = set()
     for cfg in configs:
-        out_dir = seq_dir / cfg.output_key
-        out_dir.mkdir(exist_ok=True)
+        check_output_key(cfg.output_key, channels_meta, outputs)
+        outputs.add(cfg.output_key)
 
-        preprocessor = cfg.cls()
-        timestamps_from = getattr(cfg.cls, "timestamps_from", None)
-        sources = list(cfg.key_map.values())
-
-        # Register the format written here, whatever the class declares: one
-        # .npy per frame for a frame preprocessor, one stacked .npy otherwise.
-        if issubclass(cfg.cls, FramePreprocessor):
-            _run_frame(preprocessor, seq_dir, cfg, channels_meta, out_dir, progress_cb)
-            out_loader = "npys"
-        elif issubclass(cfg.cls, SequencePreprocessor):
-            _run_sequence(preprocessor, seq_dir, cfg, channels_meta, out_dir)
-            out_loader = "npy"
-        else:
+    for cfg in configs:
+        if not issubclass(cfg.cls, (FramePreprocessor, SequencePreprocessor)):
             raise TypeError(
                 f"{cfg.cls.__name__} is neither a FramePreprocessor "
                 "nor a SequencePreprocessor"
             )
+        preprocessor = cfg.cls()
+        with swapping(seq_dir, channels=True) as swap:
+            out_dir = swap.staging / cfg.output_key
+            out_dir.mkdir()
+            # Register the format written here, whatever the class declares: one
+            # .npy per frame for a frame preprocessor, one stacked .npy otherwise.
+            if issubclass(cfg.cls, FramePreprocessor):
+                _run_frame(preprocessor, seq_dir, cfg, channels_meta, out_dir, progress_cb)
+                out_loader = "npys"
+            else:
+                _run_sequence(preprocessor, seq_dir, cfg, channels_meta, out_dir)
+                out_loader = "npy"
+            swap.commit(
+                register=partial(
+                    register_channel,
+                    seq_dir,
+                    cfg.output_key,
+                    out_loader,
+                    timestamps_from=getattr(cfg.cls, "timestamps_from", None),
+                    sources=list(cfg.key_map.values()) or None,
+                ),
+                channels=[cfg.output_key],
+            )
 
-        register_channel(
-            seq_dir,
-            cfg.output_key,
-            out_loader,
-            timestamps_from=timestamps_from,
-            sources=sources or None,
+
+def check_output_key(output_key: str, channels: dict, taken=()) -> None:
+    """Refuse an output channel name that would overwrite other data.
+
+    ``channels`` is the sequence's declared channels (or the names about to be
+    extracted, as a collection), ``taken`` the outputs of the other
+    preprocessors of the same run.
+
+    Raises:
+        ValueError: ``output_key`` names an extracted channel or another output.
+    """
+    entry = channels.get(output_key) if isinstance(channels, dict) else None
+    extracted = (
+        (entry or {}).get("kind") == "raw"
+        if isinstance(channels, dict)
+        else output_key in channels
+    )
+    if extracted:
+        raise ValueError(
+            f"Preprocessor output '{output_key}' is the name of an extracted "
+            f"channel: it would overwrite the raw data. Choose another name "
+            f"(output=<name>)."
+        )
+    if output_key in taken:
+        raise ValueError(
+            f"Two preprocessors write the channel '{output_key}'. Give one "
+            f"another name (output=<name>)."
         )
 
 
@@ -121,7 +169,9 @@ def _require_one_clock(seq_dir, cfg, ref: str, ref_clock: np.ndarray) -> None:
         if channel == ref:
             continue
         clock = _clock(seq_dir / channel / "timestamps.txt")
-        if len(clock) != len(ref_clock) or not np.allclose(clock, ref_clock, atol=1e-6):
+        if len(clock) != len(ref_clock) or not np.allclose(
+            clock, ref_clock, rtol=0.0, atol=1e-6
+        ):
             raise ValueError(
                 f"Preprocessor '{cfg.output_key}' reads '{ref}' and '{channel}', "
                 f"which are not on the same clock ({len(ref_clock)} and "
@@ -195,5 +245,12 @@ def _run_sequence(preprocessor, seq_dir, cfg, channels_meta, out_dir):
             yield Sample(data=data, timestamp=ts)
 
     result = np.asarray(preprocessor(_iter()))
+    rows = len(result) if result.ndim else 0
+    if rows != len(timestamps):
+        raise ValueError(
+            f"{cfg.cls.__name__} gave {rows} row(s) for {len(timestamps)} "
+            f"timestamp(s) of '{ref}': a SequencePreprocessor gives one row per "
+            f"sample."
+        )
     np.save(out_dir / f"{cfg.output_key}.npy", result)
     np.savetxt(out_dir / "timestamps.txt", timestamps)

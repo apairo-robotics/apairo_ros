@@ -3,6 +3,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -19,6 +20,9 @@ class BagInfo:
     duration_s: float
     message_count: int
     topics: list[TopicInfo]
+    # Message types to read the bag with when it holds no definitions (the
+    # name of a rosbags store); ``None`` means ``DEFAULT_TYPESTORE``.
+    typestore: Optional[str] = None
 
     @property
     def size_mb(self) -> float:
@@ -64,8 +68,40 @@ def is_ros1_bag(path: Path) -> bool:
     return path.is_file() and path.suffix == '.bag'
 
 
-def read_bag_info(path: Path) -> BagInfo:
+DEFAULT_TYPESTORE = "ros2_humble"
+
+
+def open_reader(path: Path, typestore: Optional[str] = None):
+    """An ``AnyReader`` on *path* that also reads a bag without definitions.
+
+    A ROS 2 sqlite3 bag recorded before Iron stores no message definitions;
+    rosbags then needs the types from a store. *typestore* names it (a
+    ``rosbags.typesys.Stores`` value such as ``"ros2_humble"`` or
+    ``"ros2_foxy"``; default ``DEFAULT_TYPESTORE``). A bag that holds its
+    definitions ignores it.
+
+    Raises:
+        ValueError: *typestore* is not a rosbags store name.
+    """
+    from rosbags.highlevel import AnyReader
+    from rosbags.typesys import Stores, get_typestore
+
+    name = typestore or DEFAULT_TYPESTORE
+    try:
+        store = get_typestore(Stores(name))
+    except ValueError:
+        raise ValueError(
+            f"Unknown typestore {name!r}; use one of "
+            f"{sorted(s.value for s in Stores)}."
+        ) from None
+    return AnyReader([path], default_typestore=store)
+
+
+def read_bag_info(path: Path, typestore: Optional[str] = None) -> BagInfo:
     """Read bag metadata, dispatching on bag format.
+
+    *typestore* names the message types to read a bag that holds no
+    definitions with (see :func:`open_reader`); the result carries it.
 
     ROS1 ``*.bag`` files use a fast index-only parser: connections and
     chunk_infos are read from the index at the end of the file, without seeking
@@ -82,7 +118,7 @@ def read_bag_info(path: Path) -> BagInfo:
         except Exception:
             pass  # fall through to the generic reader
     try:
-        return _reader_read(path)
+        return _reader_read(path, typestore)
     except Exception as exc:
         raise ValueError(f'Could not read bag metadata: {exc}') from exc
 
@@ -169,17 +205,15 @@ def _path_size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def _reader_read(path: Path) -> BagInfo:
+def _reader_read(path: Path, typestore: Optional[str] = None) -> BagInfo:
     """Read metadata via rosbags AnyReader (auto-detects ROS1/ROS2).
 
     Connection message counts and duration come from the bag index / metadata,
     so this does not scan messages.
     """
-    from rosbags.highlevel import AnyReader
-
     topic_counts: dict[str, int]   = {}
     topic_msgtypes: dict[str, str] = {}
-    with AnyReader([path]) as reader:
+    with open_reader(path, typestore) as reader:
         for conn in reader.connections:
             topic_counts[conn.topic]   = topic_counts.get(conn.topic, 0) + conn.msgcount
             topic_msgtypes[conn.topic] = conn.msgtype
@@ -192,7 +226,7 @@ def _reader_read(path: Path) -> BagInfo:
     return BagInfo(
         path=path, size_bytes=_path_size(path),
         duration_s=duration_s, message_count=sum(topic_counts.values()),
-        topics=topics,
+        topics=topics, typestore=typestore,
     )
 
 
@@ -203,16 +237,46 @@ def find_bags(directory: Path) -> list[Path]:
     """Find ROS1 (``*.bag`` files) and ROS2 (directories) bags under ``directory``.
 
     A ROS2 bag is identified by a ``metadata.yaml`` alongside a storage file
-    (``*.db3`` or ``*.mcap``); the storage-file check avoids matching the
-    ``metadata.yaml`` this tool writes into its own output sequence dirs.
+    (``*.db3`` or ``*.mcap``, or either compressed whole, ``*.db3.zstd``); the
+    storage-file check avoids matching the ``metadata.yaml`` this tool writes
+    into its own output sequence dirs.
     """
     ros1 = list(directory.rglob("*.bag"))
     ros2 = [
         meta.parent
         for meta in directory.rglob("metadata.yaml")
-        if any(meta.parent.glob("*.db3")) or any(meta.parent.glob("*.mcap"))
+        if _has_ros2_storage(meta.parent)
     ]
     return sorted(set(ros1 + ros2))
+
+
+def _has_ros2_storage(directory: Path) -> bool:
+    return any(
+        any(directory.glob(pattern))
+        for pattern in ("*.db3", "*.mcap", "*.db3.zstd", "*.mcap.zstd")
+    )
+
+
+def refuse_bag_dir(directory: Path) -> None:
+    """Refuse to write into a ROS 2 bag: its ``metadata.yaml`` would be
+    overwritten.
+
+    Raises:
+        ValueError: *directory* is a ROS 2 bag.
+    """
+    meta = directory / "metadata.yaml"
+    is_bag = _has_ros2_storage(directory)
+    if not is_bag and meta.is_file():
+        try:
+            is_bag = "rosbag2_bagfile_information" in meta.read_text(errors="replace")
+        except OSError:
+            pass
+    if is_bag:
+        raise ValueError(
+            f"{directory} is a ROS 2 bag: writing there would overwrite its "
+            f"metadata.yaml and leave the bag unreadable. Choose an output "
+            f"directory other than the one holding the bag."
+        )
 
 
 def topic_to_dir(topic: str) -> str:
