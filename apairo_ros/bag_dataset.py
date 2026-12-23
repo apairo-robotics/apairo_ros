@@ -34,6 +34,7 @@ from pathlib import Path
 import numpy as np
 from apairo.dataset.stream import StreamDataset
 
+from apairo_ros._fresh import FreshCopies
 from apairo_ros.bag import colliding_channels, topic_to_dir
 from apairo_ros.converters import (
     convert_message,
@@ -64,7 +65,8 @@ class BagDataset(StreamDataset):
         topics: Which topics to read, and under which channel names:
 
             - ``None``: every topic whose message type the extractor
-              converts, named as the extractor names them;
+              converts, named as the extractor names them; those the bag
+              holds no message of are left out, with a warning;
             - a list of topics, named as the extractor names them;
             - a dict ``{channel: topic}``, to choose the names (to match the
               channels a chain was trained on).
@@ -144,14 +146,22 @@ class BagDataset(StreamDataset):
                 )
 
         empty = [f"{c} ({channels[c]})" for c in channels if not items[c]]
-        if empty:
+        if empty and topics is None and len(empty) < len(channels):
+            warnings.warn(
+                f"{path.name}: no message could be read on {', '.join(empty)}; "
+                f"left out.",
+                UserWarning,
+                stacklevel=2,
+            )
+            channels = {c: t for c, t in channels.items() if items[c]}
+        elif empty:
             raise ValueError(f"No message could be read on: {', '.join(empty)} in {path}.")
 
         streams = {}
         for channel in channels:
             ts = np.asarray(stamps[channel], dtype=np.float64)
             order = np.argsort(ts, kind="stable")
-            streams[channel] = (ts[order], [items[channel][i] for i in order])
+            streams[channel] = (ts[order], FreshCopies([items[channel][i] for i in order]))
         super().__init__(streams)
         self.path = path
         self.topics = dict(channels)

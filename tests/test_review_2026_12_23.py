@@ -474,6 +474,25 @@ def test_two_extractions_of_one_sequence_at_once_are_refused(tmp_path, monkeypat
 # ── wrong data ────────────────────────────────────────────────────────────────
 
 
+def test_a_bag_read_in_place_gives_a_fresh_array_at_every_read(tiny_bag):
+    """RR-07: a step editing its array in place was applied again at every
+    read of the same message."""
+    bag = BagDataset(tiny_bag, topics=[IMU_TOPIC])
+    first = bag[0].data["imu"].copy()
+    for _ in range(3):
+        bag[0].data["imu"][:] += 100
+    np.testing.assert_array_equal(bag[0].data["imu"], first)
+
+
+def test_an_image_read_in_place_can_be_edited(tmp_path):
+    """RR-07: an rgb8 image came as a read-only view of the message."""
+    ts = _store("ros2")
+    bag = _write(tmp_path / "b", [("/cam", IMG, S, _image(ts, S))])
+    img = BagDataset(bag)[0].data["cam"]
+    img += 1
+    assert img.max() == 8
+
+
 def _mnt_bag(tmp_path, *kinds, name="b", n=5, **image):
     ts = _store("ros2")
     make = {
@@ -629,6 +648,26 @@ def test_a_bag_recorded_again_at_the_same_path_is_another_bag(tmp_path):
 # ── crashes ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("definition, name", [
+    ("uint8[] data\nuint32 point_stride", "foxglove_msgs/msg/PointCloud"),
+    ("float32 gyro", "vendor_msgs/msg/Imu"),
+])
+def test_a_type_of_another_package_is_skipped_with_its_reason(tmp_path, definition, name):
+    """RR-12: types were matched by their short name; a vendor's Imu failed
+    the whole bag."""
+    ts = _store("ros2")
+    ts.register(get_types_from_msg(definition, name))
+    cls = ts.types[name]
+    msg = cls(data=np.zeros(4, np.uint8), point_stride=4) if "Point" in name else cls(gyro=1.0)
+    bag = _write(tmp_path / "b", [("/imu", IMU, S, _imu_msg(ts, "ros2", S)),
+                                  ("/other", name, S, msg)], ts=ts)
+    seq, skipped = extract_bag(read_bag_info(bag), ["/imu", "/other"], tmp_path / "out")
+    assert (seq / "imu" / "imu.npy").is_file()
+    assert skipped == [f"/other ({name}: not a type apairo_ros converts)"]
+    with pytest.warns(UserWarning, match="/other"):
+        assert BagDataset(bag).keys == ["imu"]
+
+
 def test_types_are_matched_with_their_package():
     """RR-12: the ROS 1 and the ROS 2 forms, and no other package."""
     from apairo_ros.converters import SUPPORTED_MSGTYPES
@@ -770,6 +809,19 @@ def test_an_mnt_export_stopped_at_any_step_is_whole(tmp_path, sig):
     _, done = _sweep(tmp_path, sig, prepare, work, check, stride=3)
     assert [n for n, before, tree in wrong
             if tree != done and (sig == signal.SIGKILL or tree != before)] == []
+
+
+def test_topics_without_a_message_are_left_out_of_a_bag_read_whole(tmp_path, fmt):
+    """RR-17: a topic advertised and silent failed BagDataset(bag), as if it
+    had been requested."""
+    ts = _store(fmt)
+    bag = _write(tmp_path / ("b.bag" if fmt == "ros1" else "b"), [
+        ("/imu", IMU, S, _imu_msg(ts, fmt, S)), ("/cloud", PC2, S, None),
+    ], fmt)
+    with pytest.warns(UserWarning, match="/cloud"):
+        assert BagDataset(bag).keys == ["imu"]
+    with pytest.raises(ValueError, match="/cloud"):
+        BagDataset(bag, topics=["/imu", "/cloud"])
 
 
 # ── contracts ─────────────────────────────────────────────────────────────────

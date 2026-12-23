@@ -4,7 +4,9 @@
 then :func:`apairo.load_chain`) and is fed one message at a time. When a
 message arrives on the chain's reference channel, it runs the chain on the
 recent messages it keeps and returns the frame for that instant: the same
-frame the chain gives offline, on a recording of the same messages.
+frame the chain gives offline, on a recording of the same messages. One
+difference is left: a message with exactly the reference's stamp counts live
+only if it arrived first, while offline it always does.
 
 It holds no ROS dependency: :mod:`apairo_ros.live.node` wires it to ROS 2
 subscriptions, and a test can push messages directly.
@@ -18,30 +20,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from apairo.dataset.stream import StreamDataset
 
+from apairo_ros._fresh import FreshCopies
+
 if TYPE_CHECKING:
     from apairo import Sample
 
 __all__ = ["LiveSource"]
-
-
-class _Fresh:
-    """The kept messages of one channel, each handed out as a fresh copy.
-
-    The chain runs again on the messages kept, at every reference message; a
-    step that edits its array in place would otherwise be applied to the same
-    message once per run, where the recorded chain applies it once. Copies are
-    made when read, so a message the chain does not touch costs nothing.
-    """
-
-    def __init__(self, items: list[Any]) -> None:
-        self._items = items
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __getitem__(self, i: int) -> Any:
-        v = self._items[i]
-        return v.copy() if isinstance(v, np.ndarray) else v
 
 
 class LiveSource:
@@ -173,7 +157,7 @@ class LiveSource:
             return None
         source = StreamDataset(
             {
-                c: (np.asarray(self._t[c]), _Fresh(list(self._v[c])))
+                c: (np.asarray(self._t[c]), FreshCopies(list(self._v[c])))
                 for c in self.channels
             }
         )
